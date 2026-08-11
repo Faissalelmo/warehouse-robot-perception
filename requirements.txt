@@ -1,0 +1,28 @@
+# Core DL stack.
+# torch/torchvision are installed separately from the CUDA index so the
+# GPU build is used rather than the CPU wheels on PyPI:
+#   pip install torch torchvision --index-url https://download.pytorch.org/whl/cu126
+torch>=2.6
+torchvision>=0.21
+
+# YOLO11 (detection + segmentation), ByteTrack, SAM-family models,
+# and the ONNX/TensorRT export path all come from ultralytics.
+ultralytics>=8.3.0
+
+# Annotation pipeline
+pycocotools>=2.0.7
+opencv-python>=4.10
+numpy>=1.26
+Pillow>=10.3
+shapely>=2.0          # polygon simplification / validity repair for masks
+
+# Export & inference backends
+onnx>=1.16
+onnxruntime-gpu>=1.18
+
+# Data handling and reporting
+pandas>=2.2
+matplotlib>=3.9
+tqdm>=4.66
+requests>=2.32
+PyYAML>=6.0

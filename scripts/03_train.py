@@ -1,0 +1,105 @@
+"""Fine-tune YOLO11-seg on the SAM-annotated LOCO dataset.
+
+Defaults are tuned for a 6 GB laptop GPU (RTX 4050): YOLO11s-seg at
+640px with AMP fits in roughly 4.5 GB at batch 8. Raise --batch on a
+larger card.
+
+Run:
+    python scripts/03_train.py --epochs 80
+    python scripts/03_train.py --epochs 3 --batch 4   # smoke test
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+DATA_YAML = REPO_ROOT / "data" / "processed" / "loco-seg" / "data.yaml"
+REPORTS = REPO_ROOT / "reports"
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--model", default="yolo11s-seg.pt")
+    ap.add_argument("--data", type=Path, default=DATA_YAML)
+    ap.add_argument("--epochs", type=int, default=80)
+    ap.add_argument("--batch", type=int, default=8)
+    ap.add_argument("--imgsz", type=int, default=640)
+    ap.add_argument("--device", default="0")
+    ap.add_argument("--workers", type=int, default=4)
+    ap.add_argument("--name", default="yolo11s-seg-loco")
+    ap.add_argument("--patience", type=int, default=20)
+    args = ap.parse_args()
+
+    if not args.data.exists():
+        print(f"Missing {args.data} — run scripts/02_build_dataset.py first.")
+        return 1
+
+    from ultralytics import YOLO
+
+    model = YOLO(args.model)
+
+    model.train(
+        data=str(args.data),
+        epochs=args.epochs,
+        batch=args.batch,
+        imgsz=args.imgsz,
+        device=args.device,
+        workers=args.workers,
+        name=args.name,
+        patience=args.patience,
+        project=str(REPO_ROOT / "runs" / "segment"),
+        amp=True,          # half precision — required to fit 6 GB
+        cache=False,       # dataset is far larger than system RAM
+        pretrained=True,
+        seed=0,            # reproducible weights init / augmentation
+        plots=True,
+    )
+
+    print("\nEvaluating best weights on the held-out test split...")
+    best = REPO_ROOT / "runs" / "segment" / args.name / "weights" / "best.pt"
+    metrics = YOLO(str(best)).val(
+        data=str(args.data),
+        split="test",
+        imgsz=args.imgsz,
+        device=args.device,
+        plots=True,
+    )
+
+    names = metrics.names
+    summary = {
+        "weights": str(best),
+        "imgsz": args.imgsz,
+        "epochs": args.epochs,
+        "box": {
+            "mAP50": round(float(metrics.box.map50), 4),
+            "mAP50_95": round(float(metrics.box.map), 4),
+            "precision": round(float(metrics.box.mp), 4),
+            "recall": round(float(metrics.box.mr), 4),
+        },
+        "mask": {
+            "mAP50": round(float(metrics.seg.map50), 4),
+            "mAP50_95": round(float(metrics.seg.map), 4),
+            "precision": round(float(metrics.seg.mp), 4),
+            "recall": round(float(metrics.seg.mr), 4),
+        },
+        "per_class_mask_mAP50": {
+            names[c]: round(float(v), 4)
+            for c, v in zip(metrics.seg.ap_class_index, metrics.seg.ap50)
+        },
+    }
+
+    REPORTS.mkdir(parents=True, exist_ok=True)
+    out = REPORTS / "training_metrics.json"
+    out.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+
+    print(json.dumps(summary, indent=2))
+    print(f"\nWrote {out}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

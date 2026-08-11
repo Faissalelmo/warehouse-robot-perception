@@ -1,0 +1,272 @@
+"""Render measured results from reports/*.json into README.md.
+
+Every number in the README is produced by this script from a json written
+by a pipeline stage. Nothing is typed by hand, so the documentation cannot
+drift from — or overstate — what was actually measured. Sections whose
+report is missing render an explicit "not yet run" note rather than
+silently disappearing.
+
+Run after any pipeline stage:
+    python scripts/07_render_results.py
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import sys
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+REPORTS = REPO_ROOT / "reports"
+README = REPO_ROOT / "README.md"
+
+
+def load(name: str) -> dict | None:
+    p = REPORTS / name
+    if not p.exists():
+        return None
+    try:
+        return json.loads(p.read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        return None
+
+
+def pending(stage: str, script: str) -> str:
+    return f"> _{stage} not yet run — `python scripts/{script}`._"
+
+
+def pct(x: float) -> str:
+    return f"{100 * x:.1f}%"
+
+
+def render_hero() -> str:
+    train = load("training_metrics.json")
+    bench = load("benchmark.json")
+    if not train:
+        return pending("Training", "03_train.py")
+
+    mask = train["mask"]
+    box = train["box"]
+    lines = [
+        "| | mask | box |",
+        "|---|---|---|",
+        f"| mAP@50 | **{mask['mAP50']:.3f}** | {box['mAP50']:.3f} |",
+        f"| mAP@50-95 | {mask['mAP50_95']:.3f} | {box['mAP50_95']:.3f} |",
+        f"| precision | {mask['precision']:.3f} | {box['precision']:.3f} |",
+        f"| recall | {mask['recall']:.3f} | {box['recall']:.3f} |",
+        "",
+        f"_YOLO11s-seg, {train['imgsz']}px, evaluated on the held-out test split._",
+    ]
+
+    if bench and bench.get("backends"):
+        fastest = min(bench["backends"], key=lambda r: r["mean_ms"])
+        slowest = max(bench["backends"], key=lambda r: r["mean_ms"])
+        lines += [
+            "",
+            f"Fastest backend: **{fastest['backend']} {fastest['precision']}** "
+            f"at **{fastest['mean_ms']:.2f} ms** ({fastest['fps']:.0f} FPS) on "
+            f"{bench['gpu']} — {slowest['mean_ms'] / fastest['mean_ms']:.2f}× "
+            f"faster than {slowest['backend']} {slowest['precision']}.",
+        ]
+    return "\n".join(lines)
+
+
+def render_annotation() -> str:
+    qc = load("annotation_qc.json")
+    if not qc:
+        return pending("Annotation", "02_build_dataset.py")
+
+    a = qc["annotation_qc"]
+    splits = qc["splits"]
+    integrity = qc["integrity"]
+
+    lines = [
+        "**Dataset built**",
+        "",
+        "| split | images | instances |",
+        "|---|---|---|",
+    ]
+    for name in ("train", "val", "test"):
+        if name in splits:
+            s = splits[name]
+            lines.append(f"| {name} | {s['images']:,} | {s['objects']:,} |")
+    total_i = sum(s["images"] for s in splits.values())
+    total_o = sum(s["objects"] for s in splits.values())
+    lines.append(f"| **total** | **{total_i:,}** | **{total_o:,}** |")
+
+    lines += [
+        "",
+        "**Mask generation QC**",
+        "",
+        "| outcome | count | share |",
+        "|---|---|---|",
+        f"| accepted SAM mask | {a['accepted']:,} | {pct(a['acceptance_rate'])} |",
+        f"| fell back to box | {a['fell_back_to_box']:,} | "
+        f"{pct(a['fell_back_to_box'] / a['boxes'])} |",
+        f"| ↳ rejected: underfill | {a['rejected_underfill']:,} | |",
+        f"| ↳ rejected: spill | {a['rejected_spill']:,} | |",
+        f"| ↳ rejected: empty | {a['rejected_empty']:,} | |",
+        f"| ↳ rejected: degenerate | {a['rejected_degenerate']:,} | |",
+        f"| **boxes processed** | **{a['boxes']:,}** | |",
+        "",
+        f"Generated with `{qc['sam_model']}` in "
+        f"{qc['elapsed_seconds'] / 60:.0f} min "
+        f"({qc.get('images_per_second', 0):.2f} img/s).",
+    ]
+
+    per_class = a.get("per_class_acceptance_rate") or {}
+    if per_class:
+        lines += ["", "Per-class acceptance:", ""]
+        lines += ["| class | accepted |", "|---|---|"]
+        for k, v in sorted(per_class.items(), key=lambda kv: -kv[1]):
+            lines.append(f"| {k} | {pct(v)} |")
+
+    dropped = integrity.get("dropped_bad_boxes", 0)
+    missing = integrity.get("missing_on_disk", 0)
+    lines += [
+        "",
+        f"Integrity: {integrity['images_in_json']:,} images and "
+        f"{integrity['annotations_in_json']:,} annotations in the source json; "
+        f"{missing:,} images unresolved on disk, {dropped:,} degenerate boxes "
+        f"(width or height ≤ 1 px) dropped as unusable SAM prompts.",
+    ]
+    return "\n".join(lines)
+
+
+def render_geometry() -> str:
+    if not (REPO_ROOT / "docs" / "mask_geometry.png").exists():
+        return pending("Figures", "06_report_figures.py")
+    return "\n".join([
+        "![mask geometry](docs/mask_geometry.png)",
+        "",
+        "![annotation samples](docs/annotation_samples.jpg)",
+        "",
+        "![class distribution](docs/class_distribution.png)",
+    ])
+
+
+def render_training() -> str:
+    train = load("training_metrics.json")
+    if not train:
+        return pending("Training", "03_train.py")
+
+    lines = ["### Segmentation accuracy", ""]
+    lines += ["| class | mask mAP@50 |", "|---|---|"]
+    for k, v in sorted(train.get("per_class_mask_mAP50", {}).items(),
+                       key=lambda kv: -kv[1]):
+        lines.append(f"| {k} | {v:.3f} |")
+    lines += [
+        "",
+        f"Trained {train['epochs']} epochs at {train['imgsz']}px.",
+    ]
+    return "\n".join(lines)
+
+
+def render_tracking() -> str:
+    tr = load("tracking_stats.json")
+    if not tr:
+        return pending("Tracking", "04_track.py")
+
+    s = tr["stats"]
+    lines = [
+        "### Multi-object tracking",
+        "",
+        f"ByteTrack over a real {s['frames']}-frame LOCO capture sequence "
+        f"({tr['fps_from_timestamps']} FPS from frame timestamps).",
+        "",
+        "| metric | value |",
+        "|---|---|",
+        f"| frames | {s['frames']} |",
+        f"| detections | {s['detections']:,} |",
+        f"| unique track IDs | {s['unique_track_ids']} |",
+        f"| mean track length | {s['mean_track_length_frames']} frames |",
+        f"| longest track | {s['longest_track_frames']} frames |",
+        f"| short-lived tracks (≤2 frames) | {s['short_lived_tracks']} "
+        f"({pct(s['short_lived_fraction'])}) |",
+        f"| fragmentation events | {s['fragmentation_events']} |",
+        f"| mean tracked objects / frame | {s['mean_ids_per_frame']} |",
+        "",
+        "> LOCO has no ground-truth track IDs, so these are **stability "
+        "proxies** computed from predicted tracks — not MOTA or IDF1.",
+    ]
+    return "\n".join(lines)
+
+
+def render_benchmark() -> str:
+    b = load("benchmark.json")
+    if not b or not b.get("backends"):
+        return pending("Benchmark", "05_export_benchmark.py")
+
+    lines = [
+        "### Deployment latency",
+        "",
+        f"`{b['gpu']}`, {b['imgsz']}×{b['imgsz']}, batch 1, "
+        f"{b['iterations']} timed iterations after {b['warmup']} warmup.",
+        "",
+        "| backend | precision | mean ms | p95 ms | FPS | speedup |",
+        "|---|---|---|---|---|---|",
+    ]
+    for r in sorted(b["backends"], key=lambda r: r["mean_ms"]):
+        lines.append(
+            f"| {r['backend']} | {r['precision']} | {r['mean_ms']:.2f} | "
+            f"{r['p95_ms']:.2f} | {r['fps']:.0f} | "
+            f"{r.get('speedup_vs_slowest', 1):.2f}× |"
+        )
+
+    acc = b.get("accuracy_by_backend") or {}
+    if acc:
+        lines += [
+            "",
+            "Accuracy retained after export and quantisation:",
+            "",
+            "| backend | mask mAP@50 | box mAP@50 |",
+            "|---|---|---|",
+        ]
+        for k, v in acc.items():
+            lines.append(f"| {k} | {v['mask_mAP50']:.3f} | {v['box_mAP50']:.3f} |")
+
+    lines += ["", f"_{b['_methodology']}_"]
+    return "\n".join(lines)
+
+
+RENDERERS = {
+    "HERO": render_hero,
+    "ANNOTATION": render_annotation,
+    "GEOMETRY": render_geometry,
+    "TRAINING": render_training,
+    "TRACKING": render_tracking,
+    "BENCHMARK": render_benchmark,
+}
+
+
+def main() -> int:
+    if not README.exists():
+        print(f"Missing {README}")
+        return 1
+
+    text = README.read_text(encoding="utf-8")
+
+    for key, fn in RENDERERS.items():
+        marker = f"<!-- RESULTS:{key} -->"
+        body = fn()
+        block = f"{marker}\n\n{body}\n\n<!-- /RESULTS:{key} -->"
+
+        existing = re.compile(
+            re.escape(marker) + r".*?" + re.escape(f"<!-- /RESULTS:{key} -->"),
+            re.DOTALL,
+        )
+        if existing.search(text):
+            text = existing.sub(lambda _: block, text)
+        elif marker in text:
+            text = text.replace(marker, block)
+        else:
+            print(f"  ! no marker for {key}")
+
+    README.write_text(text, encoding="utf-8")
+    print(f"Rendered results into {README}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,189 @@
+# Warehouse Robot Perception
+
+Instance segmentation, multi-object tracking and edge-optimised deployment for
+intralogistics robots — trained on [LOCO](https://github.com/tum-fml/loco),
+a real warehouse dataset of 5,097 annotated frames captured on Kinect and
+RealSense cameras across five logistics sites.
+
+The model detects and segments the five object classes a warehouse robot has to
+reason about to move safely and pick reliably: **pallets, small load carriers,
+stillages, forklifts and pallet trucks**.
+
+<!-- RESULTS:HERO -->
+
+> _Training not yet run — `python scripts/03_train.py`._
+
+<!-- /RESULTS:HERO -->
+
+---
+
+## Why this project exists
+
+Most warehouse perception demos stop at "we ran YOLO on some boxes". Three
+things separate a demo from something you could put on a robot, and this repo
+does all three:
+
+1. **The labels didn't exist.** LOCO ships bounding boxes only — its
+   `segmentation` field is just the box rectangle replayed as a polygon
+   (`isbbox: true`, and `area` equals `w × h` exactly). Training a segmentation
+   model needed masks, so the pipeline generates them with SAM and then
+   *verifies* they are really masks rather than boxes in disguise.
+2. **Tracking needs time, not stills.** LOCO is distributed as loose images,
+   but each capture folder is one continuous recording named by frame
+   timestamp. Sorting by that timestamp reconstructs the original video and
+   makes a genuine multi-object tracking evaluation possible.
+3. **Latency is the deployment constraint.** A robot perception loop has a
+   frame deadline. The model is exported to ONNX and TensorRT and benchmarked
+   at FP32/FP16/INT8 with **accuracy re-measured at every precision**, because
+   a 3× speedup that stops detecting pallets is not a speedup.
+
+---
+
+## Pipeline
+
+```
+LOCO images (733 MB)          LOCO COCO json (103 MB)
+        │                              │
+        └──────────────┬───────────────┘
+                       ▼
+        01  download + integrity check
+                       ▼
+        02  SAM-assisted annotation  ──►  QC gates ──►  reports/annotation_qc.json
+              boxes ➜ instance masks       (accept / reject / box-fallback)
+                       ▼
+             YOLO-seg dataset (train/val/test)
+                       ▼
+        03  fine-tune YOLO11s-seg    ──►  reports/training_metrics.json
+                       ▼
+        04  ByteTrack over real capture sequences
+                                     ──►  reports/tracking_stats.json
+                       ▼
+        05  ONNX / TensorRT export + latency & accuracy benchmark
+                                     ──►  reports/benchmark.json
+```
+
+---
+
+## The annotation pipeline
+
+The interesting engineering is here. Prompting SAM with a ground-truth box
+usually produces a good mask, but "usually" is not a dataset. Every generated
+mask passes geometric acceptance gates before it is written:
+
+| Gate | Rejects |
+|---|---|
+| `area >= 24 px` | empty or collapsed masks |
+| `mask_area / box_area >= 0.10` | SAM latching onto a small detail inside the box |
+| `mask_area / box_area <= 1.30` | SAM bleeding out into the background |
+| largest contour, `>= 3` vertices after simplification | speckle and degenerate polygons |
+
+A rejected mask does **not** drop the instance — it falls back to the
+rectangular box as a 4-point polygon. That keeps recall intact and bounds the
+worst case at "no better than the original box" instead of losing the object.
+
+Throughput comes from batching: SAM's image encoder is the expensive part, so
+every box in a frame is prompted in a single call and the encoder runs once per
+image rather than once per object.
+
+<!-- RESULTS:ANNOTATION -->
+
+> _Annotation not yet run — `python scripts/02_build_dataset.py`._
+
+<!-- /RESULTS:ANNOTATION -->
+
+### Proving the masks are real
+
+"We used SAM" is a claim. If the polygons had silently collapsed back to their
+prompting boxes, every downstream metric would still look fine while the
+segmentation dataset was worthless. So the pipeline measures polygon geometry
+directly — the fill ratio (polygon area ÷ its own bounding-box area) spikes at
+1.0 if masks are secretly rectangles.
+
+<!-- RESULTS:GEOMETRY -->
+
+> _Figures not yet run — `python scripts/06_report_figures.py`._
+
+<!-- /RESULTS:GEOMETRY -->
+
+---
+
+## Results
+
+<!-- RESULTS:TRAINING -->
+
+> _Training not yet run — `python scripts/03_train.py`._
+
+<!-- /RESULTS:TRAINING -->
+
+<!-- RESULTS:TRACKING -->
+
+> _Tracking not yet run — `python scripts/04_track.py`._
+
+<!-- /RESULTS:TRACKING -->
+
+<!-- RESULTS:BENCHMARK -->
+
+> _Benchmark not yet run — `python scripts/05_export_benchmark.py`._
+
+<!-- /RESULTS:BENCHMARK -->
+
+---
+
+## Reproducing
+
+Requires an NVIDIA GPU. Developed on an RTX 4050 Laptop (6 GB), CUDA 12.6.
+
+```bash
+python -m venv .venv && .venv/Scripts/activate      # Windows
+pip install torch torchvision --index-url https://download.pytorch.org/whl/cu126
+pip install -r requirements.txt
+
+python scripts/01_download_dataset.py        # ~733 MB images + annotations
+python scripts/02_build_dataset.py           # SAM annotation pass
+python scripts/03_train.py --epochs 80
+python scripts/04_track.py --auto
+python scripts/05_export_benchmark.py
+python scripts/06_report_figures.py
+```
+
+`02` and `03` are the long stages. Both are checkpointed by their outputs —
+re-running skips work that already exists.
+
+### Layout
+
+```
+src/warehouse_perception/
+  annotation.py   SAM prompting, QC gates, polygon conversion
+  coco.py         LOCO parsing, integrity checks, deterministic splitting
+  tracking.py     sequence reconstruction, track-stability metrics
+  benchmark.py    synchronised GPU timing, percentile latency
+scripts/          numbered pipeline stages, each writes a json report
+reports/          measured results (committed — these are the real numbers)
+docs/             generated figures
+```
+
+---
+
+## Notes and limitations
+
+- **Masks are SAM-generated, not human-verified.** They are quality-gated, and
+  the acceptance rate and fill-ratio distribution are reported, but this is
+  model-assisted labelling — the accepted standard for bootstrapping
+  segmentation from detection data, not a substitute for a human pass.
+- **Tracking has no ground truth.** LOCO carries no track IDs, so MOTA and IDF1
+  cannot be computed. The reported figures are stability proxies computed from
+  predicted tracks (fragmentation, lifetime, ID churn) and are labelled as
+  such throughout — they are deliberately *not* presented as MOTA.
+- **Benchmarks are single-GPU, single-batch.** Numbers are from one RTX 4050
+  Laptop at batch 1 and will differ on other hardware. The methodology
+  (synchronised timing, discarded warmup, percentiles over 200 iterations) is
+  in `src/warehouse_perception/benchmark.py`.
+- **Split is by frame, not by capture session.** Frames from one recording can
+  land in both train and val, so val metrics are optimistic relative to a
+  fully unseen-site evaluation. A site-level split is the honest harder
+  benchmark and is the obvious next step.
+
+## Licence and attribution
+
+Code in this repository is MIT. The LOCO dataset is the work of TUM fml and is
+subject to its own licence — see [tum-fml/loco](https://github.com/tum-fml/loco).
