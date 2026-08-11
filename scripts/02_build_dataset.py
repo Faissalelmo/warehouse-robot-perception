@@ -7,9 +7,16 @@ Pipeline stages:
      with geometric QC gates and box fallback on rejection
   4. emit YOLO-seg labels, the dataset yaml, and a QC report
 
+The SAM pass takes hours on a laptop GPU, so it is **resumable**: each
+image's QC result is appended to `reports/annotation_log.jsonl` as soon
+as it is written. Re-running skips any image whose label file and log
+entry both exist, and the final report is aggregated from the log rather
+than from in-memory counters — so statistics stay complete and correct
+across any number of interruptions.
+
 Run:
-    python scripts/02_build_dataset.py --limit 0        # full dataset
-    python scripts/02_build_dataset.py --limit 200      # quick smoke test
+    python -u scripts/02_build_dataset.py           # full dataset
+    python -u scripts/02_build_dataset.py --limit 200
 """
 
 from __future__ import annotations
@@ -37,6 +44,7 @@ RAW_IMAGES = REPO_ROOT / "data" / "raw" / "loco"
 RAW_ANNOTATIONS = REPO_ROOT / "data" / "raw" / "loco-annotations"
 OUT = REPO_ROOT / "data" / "processed" / "loco-seg"
 REPORTS = REPO_ROOT / "reports"
+LOG_NAME = "annotation_log.jsonl"
 
 
 def output_stem(sample) -> str:
@@ -44,10 +52,9 @@ def output_stem(sample) -> str:
 
     LOCO names images by capture timestamp inside per-subset/per-camera
     folders. Copying them into one flat split directory on the bare name
-    risks two subsets colliding, so the subset and camera are folded into
-    the stem.
+    risks two subsets colliding, so the subset and camera are folded in.
     """
-    parts = [p for p in sample.file_path.parts[-4:-1] if p not in ("color",)]
+    parts = [p for p in sample.file_path.parts[-4:-1] if p != "color"]
     prefix = "_".join(parts[-2:]) if parts else "loco"
     return f"{prefix}_{sample.file_path.stem}"
 
@@ -66,6 +73,29 @@ def link_or_copy(src: Path, dst: Path) -> None:
         shutil.copy2(src, dst)
 
 
+def load_log(path: Path) -> dict[str, dict]:
+    """Read the resume log, tolerating a truncated final line.
+
+    A run killed mid-write can leave a partial last record; that line is
+    dropped rather than aborting the resume.
+    """
+    if not path.exists():
+        return {}
+    done: dict[str, dict] = {}
+    with open(path, "r", encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if "stem" in rec:
+                done[rec["stem"]] = rec
+    return done
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--sam-model", default="mobile_sam.pt",
@@ -74,89 +104,114 @@ def main() -> int:
     ap.add_argument("--limit", type=int, default=0,
                     help="cap images processed (0 = all); useful for smoke tests")
     ap.add_argument("--out", type=Path, default=OUT)
+    ap.add_argument("--restart", action="store_true",
+                    help="ignore the resume log and redo every image")
     args = ap.parse_args()
 
-    print("=" * 70)
-    print("Stage 1/4  parsing LOCO annotations")
-    print("=" * 70)
+    REPORTS.mkdir(parents=True, exist_ok=True)
+    log_path = REPORTS / LOG_NAME
+    if args.restart:
+        log_path.unlink(missing_ok=True)
+
+    print("=" * 70, flush=True)
+    print("Stage 1/4  parsing LOCO annotations", flush=True)
+    print("=" * 70, flush=True)
     samples, class_names, integrity = load_samples(RAW_IMAGES, RAW_ANNOTATIONS)
     print(json.dumps({k: v for k, v in integrity.items() if k != "categories"},
-                     indent=2))
-    print(f"classes: {class_names}")
+                     indent=2), flush=True)
+    print(f"classes: {class_names}", flush=True)
     if not samples:
         print("No usable samples — aborting.")
         return 1
 
-    print()
-    print("=" * 70)
-    print("Stage 2/4  splitting")
-    print("=" * 70)
+    print(flush=True)
+    print("=" * 70, flush=True)
+    print("Stage 2/4  splitting", flush=True)
+    print("=" * 70, flush=True)
     splits = split_samples(samples)
     for name, items in splits.items():
         objs = sum(s.num_objects for s in items)
-        print(f"  {name:5s} {len(items):5d} images  {objs:7d} objects")
+        print(f"  {name:5s} {len(items):5d} images  {objs:7d} objects", flush=True)
 
     if args.limit:
         for name in splits:
             keep = max(1, int(args.limit * len(splits[name]) / len(samples)))
             splits[name] = splits[name][:keep]
-        print(f"  (limited to ~{args.limit} images for a smoke test)")
+        print(f"  (limited to ~{args.limit} images for a smoke test)", flush=True)
 
-    print()
-    print("=" * 70)
-    print(f"Stage 3/4  SAM-assisted mask generation ({args.sam_model})")
-    print("=" * 70)
+    done = load_log(log_path)
+    total = sum(len(v) for v in splits.values())
+    if done:
+        print(f"  resume log holds {len(done)} completed images", flush=True)
+
+    print(flush=True)
+    print("=" * 70, flush=True)
+    print(f"Stage 3/4  SAM-assisted mask generation ({args.sam_model})", flush=True)
+    print("=" * 70, flush=True)
     from ultralytics import SAM
 
     sam = SAM(args.sam_model)
     cls_to_id = {name: i for i, name in enumerate(class_names)}
-    stats = QCStats()
     started = time.time()
+    processed = skipped = 0
 
-    total = sum(len(v) for v in splits.values())
-    done = 0
+    with open(log_path, "a", encoding="utf-8") as log:
+        for split_name, items in splits.items():
+            img_dir = args.out / "images" / split_name
+            lbl_dir = args.out / "labels" / split_name
+            img_dir.mkdir(parents=True, exist_ok=True)
+            lbl_dir.mkdir(parents=True, exist_ok=True)
 
-    for split_name, items in splits.items():
-        img_dir = args.out / "images" / split_name
-        lbl_dir = args.out / "labels" / split_name
-        img_dir.mkdir(parents=True, exist_ok=True)
-        lbl_dir.mkdir(parents=True, exist_ok=True)
+            for s in items:
+                stem = output_stem(s)
+                label_path = lbl_dir / f"{stem}.txt"
 
-        for s in items:
-            boxes_xyxy = [xywh_to_xyxy(b) for b in s.boxes_xywh]
-            rows = annotate_image(
-                sam,
-                str(s.file_path),
-                boxes_xyxy,
-                s.class_names,
-                s.width,
-                s.height,
-                stats,
-                device=args.device,
-            )
+                # Both the log entry and the label file must exist, or the
+                # image is redone — a label without a log entry would leave
+                # a hole in the statistics.
+                if stem in done and label_path.exists():
+                    skipped += 1
+                    continue
 
-            stem = output_stem(s)
-            link_or_copy(s.file_path, img_dir / f"{stem}{s.file_path.suffix}")
-            write_label_file(
-                lbl_dir / f"{stem}.txt",
-                [(cls_to_id[name], poly) for name, poly in rows],
-            )
+                boxes_xyxy = [xywh_to_xyxy(b) for b in s.boxes_xywh]
+                rows, img_stats = annotate_image(
+                    sam,
+                    str(s.file_path),
+                    boxes_xyxy,
+                    s.class_names,
+                    s.width,
+                    s.height,
+                    device=args.device,
+                )
 
-            done += 1
-            if done % 25 == 0 or done == total:
-                rate = done / max(time.time() - started, 1e-6)
-                eta = (total - done) / max(rate, 1e-6)
-                print(f"\r  {done}/{total} images  {rate:5.1f} img/s  "
-                      f"ETA {eta/60:5.1f} min  "
-                      f"accept {stats.acceptance_rate:6.1%}",
-                      end="", flush=True)
-    print()
+                link_or_copy(s.file_path, img_dir / f"{stem}{s.file_path.suffix}")
+                write_label_file(
+                    label_path,
+                    [(cls_to_id[name], poly) for name, poly in rows],
+                )
+
+                rec = {"stem": stem, "split": split_name, **img_stats.compact()}
+                log.write(json.dumps(rec) + "\n")
+                log.flush()   # survive a kill: never lose completed work
+
+                processed += 1
+                if processed % 25 == 0:
+                    elapsed = time.time() - started
+                    rate = processed / max(elapsed, 1e-6)
+                    remaining = total - skipped - processed
+                    print(f"  {processed + skipped}/{total}  "
+                          f"{rate:5.2f} img/s  "
+                          f"ETA {remaining / max(rate, 1e-6) / 60:6.1f} min",
+                          flush=True)
 
     elapsed = time.time() - started
-    print()
-    print("=" * 70)
-    print("Stage 4/4  writing dataset yaml + QC report")
-    print("=" * 70)
+    print(f"  processed {processed}, skipped {skipped} "
+          f"in {elapsed / 60:.1f} min", flush=True)
+
+    print(flush=True)
+    print("=" * 70, flush=True)
+    print("Stage 4/4  writing dataset yaml + QC report", flush=True)
+    print("=" * 70, flush=True)
 
     data_yaml = {
         "path": str(args.out.resolve()),
@@ -168,33 +223,45 @@ def main() -> int:
     yaml_path = args.out / "data.yaml"
     yaml_path.write_text(yaml.safe_dump(data_yaml, sort_keys=False),
                          encoding="utf-8")
-    print(f"  wrote {yaml_path}")
+    print(f"  wrote {yaml_path}", flush=True)
 
-    REPORTS.mkdir(parents=True, exist_ok=True)
+    # Aggregate from the log, not from in-memory counters, so the report is
+    # complete even when most of the work happened in an earlier run.
+    all_records = load_log(log_path)
+    stats = QCStats()
+    per_split: dict[str, dict[str, int]] = {}
+    for rec in all_records.values():
+        stats.merge(QCStats.from_compact(rec))
+        sp = per_split.setdefault(rec.get("split", "?"),
+                                  {"images": 0, "objects": 0})
+        sp["images"] += 1
+        sp["objects"] += rec.get("b", 0)
+
     report = {
         "integrity": {k: v for k, v in integrity.items() if k != "categories"},
         "classes": class_names,
-        "splits": {k: {"images": len(v),
-                       "objects": sum(s.num_objects for s in v)}
-                   for k, v in splits.items()},
+        "splits": per_split,
         "sam_model": args.sam_model,
         "annotation_qc": stats.as_dict(),
         "elapsed_seconds": round(elapsed, 1),
-        "images_per_second": round(done / elapsed, 2) if elapsed else None,
+        "images_per_second": round(processed / elapsed, 2) if elapsed else None,
+        "_note": ("Aggregated from reports/annotation_log.jsonl; the run may "
+                  "have spanned several resumed sessions."),
     }
     report_path = REPORTS / "annotation_qc.json"
     report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
-    print(f"  wrote {report_path}")
+    print(f"  wrote {report_path}", flush=True)
 
-    print()
-    print(f"  boxes processed     {stats.boxes}")
-    print(f"  masks accepted      {stats.accepted}  ({stats.acceptance_rate:.1%})")
-    print(f"  fell back to box    {stats.fell_back_to_box}")
-    print(f"    rejected empty      {stats.rejected_empty}")
-    print(f"    rejected underfill  {stats.rejected_underfill}")
-    print(f"    rejected spill      {stats.rejected_spill}")
-    print(f"    rejected degenerate {stats.rejected_degenerate}")
-    print(f"  elapsed             {elapsed/60:.1f} min")
+    print(flush=True)
+    print(f"  images annotated    {stats.images}", flush=True)
+    print(f"  boxes processed     {stats.boxes}", flush=True)
+    print(f"  masks accepted      {stats.accepted}  "
+          f"({stats.acceptance_rate:.1%})", flush=True)
+    print(f"  fell back to box    {stats.fell_back_to_box}", flush=True)
+    print(f"    rejected empty      {stats.rejected_empty}", flush=True)
+    print(f"    rejected underfill  {stats.rejected_underfill}", flush=True)
+    print(f"    rejected spill      {stats.rejected_spill}", flush=True)
+    print(f"    rejected degenerate {stats.rejected_degenerate}", flush=True)
     return 0
 
 

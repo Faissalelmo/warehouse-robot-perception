@@ -22,6 +22,7 @@ from typing import Iterable, Sequence
 
 import cv2
 import numpy as np
+import torch
 
 # Geometric acceptance gates for a SAM mask given its prompting box.
 MIN_BOX_FILL = 0.10   # mask must cover >=10% of its box (rejects near-empty)
@@ -29,6 +30,18 @@ MAX_BOX_SPILL = 1.30  # mask may exceed box area by <=30% (rejects runaway)
 MIN_MASK_PIXELS = 24  # absolute floor, guards degenerate tiny instances
 POLY_EPSILON_FRAC = 0.004  # Douglas-Peucker tolerance as fraction of perimeter
 MIN_POLY_POINTS = 3
+
+# SAM's cost is flat up to roughly this many prompts, then grows sharply as
+# the decoder stops fitting in one batch and full-resolution mask upsampling
+# dominates. Measured on an RTX 4050: 32 boxes ~164 ms, 190 boxes ~3.9 s.
+# Chunking keeps throughput linear on the crowded frames that make up the
+# tail of LOCO (some have 190+ objects).
+MAX_PROMPTS_PER_CALL = 32
+
+# Contours are extracted from a crop around the prompting box rather than
+# the full frame. The crop is padded so a mask that spills outside its box
+# is still measurable — without padding the spill gate could never fire.
+CROP_PAD_FRAC = 0.30
 
 
 @dataclass
@@ -56,6 +69,55 @@ class QCStats:
             self.per_class_accepted[cls_name] = (
                 self.per_class_accepted.get(cls_name, 0) + 1
             )
+
+    def merge(self, other: "QCStats") -> None:
+        """Fold another QCStats into this one.
+
+        Lets per-image stats be accumulated across a run and, crucially,
+        rebuilt from a persisted log when a run is resumed.
+        """
+        self.images += other.images
+        self.boxes += other.boxes
+        self.accepted += other.accepted
+        self.rejected_empty += other.rejected_empty
+        self.rejected_underfill += other.rejected_underfill
+        self.rejected_spill += other.rejected_spill
+        self.rejected_degenerate += other.rejected_degenerate
+        self.fell_back_to_box += other.fell_back_to_box
+        for k, v in other.per_class_total.items():
+            self.per_class_total[k] = self.per_class_total.get(k, 0) + v
+        for k, v in other.per_class_accepted.items():
+            self.per_class_accepted[k] = self.per_class_accepted.get(k, 0) + v
+
+    def compact(self) -> dict:
+        """Minimal dict for the per-image resume log."""
+        return {
+            "i": self.images,
+            "b": self.boxes,
+            "a": self.accepted,
+            "re": self.rejected_empty,
+            "ru": self.rejected_underfill,
+            "rs": self.rejected_spill,
+            "rd": self.rejected_degenerate,
+            "fb": self.fell_back_to_box,
+            "pct": self.per_class_total,
+            "pca": self.per_class_accepted,
+        }
+
+    @classmethod
+    def from_compact(cls, d: dict) -> "QCStats":
+        return cls(
+            images=d.get("i", 0),
+            boxes=d.get("b", 0),
+            accepted=d.get("a", 0),
+            rejected_empty=d.get("re", 0),
+            rejected_underfill=d.get("ru", 0),
+            rejected_spill=d.get("rs", 0),
+            rejected_degenerate=d.get("rd", 0),
+            fell_back_to_box=d.get("fb", 0),
+            per_class_total=dict(d.get("pct", {})),
+            per_class_accepted=dict(d.get("pca", {})),
+        )
 
     def as_dict(self) -> dict:
         d = asdict(self)
@@ -122,17 +184,37 @@ def normalise_polygon(poly: np.ndarray, width: int, height: int) -> list[float]:
     return [round(float(v), 6) for v in out.reshape(-1)]
 
 
+def crop_window(
+    box_xyxy: Sequence[float], width: int, height: int
+) -> tuple[int, int, int, int]:
+    """Padded integer window around a box, clamped to the image."""
+    x1, y1, x2, y2 = box_xyxy
+    px = CROP_PAD_FRAC * (x2 - x1)
+    py = CROP_PAD_FRAC * (y2 - y1)
+    return (
+        max(0, int(x1 - px)),
+        max(0, int(y1 - py)),
+        min(width, int(x2 + px) + 1),
+        min(height, int(y2 + py) + 1),
+    )
+
+
 def vet_mask(
-    mask: np.ndarray,
+    mask_crop: np.ndarray,
+    origin: tuple[int, int],
     box_xyxy: Sequence[float],
     stats: QCStats,
 ) -> np.ndarray | None:
     """Accept or reject a SAM mask for the box that prompted it.
 
-    Returns the polygon on acceptance, None on rejection, and increments
-    the matching rejection counter either way.
+    `mask_crop` is the padded window around the box, `origin` its top-left
+    corner in full-image coordinates. Working on the crop rather than the
+    whole frame is what keeps this affordable on crowded images.
+
+    Returns the polygon in full-image coordinates on acceptance, None on
+    rejection, incrementing the matching counter either way.
     """
-    area = float((mask > 0).sum())
+    area = float(np.count_nonzero(mask_crop))
     if area < MIN_MASK_PIXELS:
         stats.rejected_empty += 1
         return None
@@ -148,10 +230,13 @@ def vet_mask(
         stats.rejected_spill += 1
         return None
 
-    poly = mask_to_polygon(mask)
+    poly = mask_to_polygon(mask_crop)
     if poly is None:
         stats.rejected_degenerate += 1
         return None
+
+    poly[:, 0] += origin[0]
+    poly[:, 1] += origin[1]
     return poly
 
 
@@ -162,33 +247,60 @@ def annotate_image(
     class_names: list[str],
     width: int,
     height: int,
-    stats: QCStats,
     device: str = "cuda",
-) -> list[tuple[str, list[float]]]:
-    """Return `(class_name, normalised_polygon)` for every box in one image.
+) -> tuple[list[tuple[str, list[float]]], QCStats]:
+    """Segment one image's boxes.
+
+    Returns `(class_name, normalised_polygon)` per box, plus the QC stats
+    for this image alone so the caller can both accumulate them and
+    persist them for resume.
 
     All boxes are prompted in one call so the SAM image encoder runs once.
     """
-    stats.images += 1
-    stats.boxes += len(boxes_xyxy)
+    stats = QCStats()
+    stats.images = 1
+    stats.boxes = len(boxes_xyxy)
     if not boxes_xyxy:
-        return []
+        return [], stats
 
     clipped = [clip_box(b, width, height) for b in boxes_xyxy]
 
-    masks = None
-    try:
-        results = sam_model(image_path, bboxes=clipped, device=device, verbose=False)
-        if results and results[0].masks is not None:
-            masks = results[0].masks.data.cpu().numpy()
-    except Exception as exc:  # a single bad image must not kill the run
-        print(f"  ! SAM failed on {image_path}: {exc}")
+    # Prompt in chunks and keep only the cropped window of each mask, so
+    # neither the decoder nor the contour pass sees a crowded frame all at
+    # once. Storing crops instead of full masks also keeps peak memory
+    # proportional to object size rather than frame size times object count.
+    crops: list[np.ndarray | None] = [None] * len(clipped)
+    origins: list[tuple[int, int]] = [(0, 0)] * len(clipped)
+
+    for start in range(0, len(clipped), MAX_PROMPTS_PER_CALL):
+        chunk = clipped[start:start + MAX_PROMPTS_PER_CALL]
+        try:
+            results = sam_model(image_path, bboxes=chunk, device=device,
+                                verbose=False)
+        except Exception as exc:  # a single bad chunk must not kill the run
+            print(f"  ! SAM failed on {image_path} "
+                  f"[{start}:{start + len(chunk)}]: {exc}")
+            continue
+
+        if not results or results[0].masks is None:
+            continue
+        masks = results[0].masks.data
+
+        for j, box in enumerate(chunk):
+            if j >= len(masks):
+                break
+            x0, y0, x1c, y1c = crop_window(box, width, height)
+            if x1c <= x0 or y1c <= y0:
+                continue
+            sub = masks[j, y0:y1c, x0:x1c]
+            crops[start + j] = sub.to(torch.uint8).cpu().numpy()
+            origins[start + j] = (x0, y0)
 
     rows: list[tuple[str, list[float]]] = []
     for i, (box, cls_name) in enumerate(zip(clipped, class_names)):
         poly = None
-        if masks is not None and i < len(masks):
-            poly = vet_mask(masks[i], box, stats)
+        if crops[i] is not None:
+            poly = vet_mask(crops[i], origins[i], box, stats)
 
         if poly is None:
             poly = box_polygon(box)
@@ -201,7 +313,7 @@ def annotate_image(
         stats.record(cls_name, accepted)
         rows.append((cls_name, normalise_polygon(poly, width, height)))
 
-    return rows
+    return rows, stats
 
 
 def write_label_file(path, rows: Iterable[tuple[int, list[float]]]) -> None:
