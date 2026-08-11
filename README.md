@@ -87,7 +87,40 @@ image rather than once per object.
 
 <!-- RESULTS:ANNOTATION -->
 
-> _Annotation not yet run — `python scripts/02_build_dataset.py`._
+**Dataset built**
+
+| split | images | instances |
+|---|---|---|
+| train | 3,797 | 113,121 |
+| val | 780 | 24,013 |
+| test | 520 | 14,289 |
+| **total** | **5,097** | **151,423** |
+
+**Mask generation QC**
+
+| outcome | count | share |
+|---|---|---|
+| accepted SAM mask | 148,785 | 98.3% |
+| fell back to box | 2,638 | 1.7% |
+| ↳ rejected: underfill | 861 | |
+| ↳ rejected: spill | 904 | |
+| ↳ rejected: empty | 643 | |
+| ↳ rejected: degenerate | 103 | |
+| **boxes processed** | **151,423** | |
+
+Generated with `mobile_sam.pt` in 22 min (3.95 img/s).
+
+Per-class acceptance:
+
+| class | accepted |
+|---|---|
+| stillage | 99.7% |
+| forklift | 99.5% |
+| pallet_truck | 99.5% |
+| small_load_carrier | 99.3% |
+| pallet | 98.0% |
+
+Integrity: 5,097 images and 151,428 annotations in the source json; 0 images unresolved on disk, 5 degenerate boxes (width or height ≤ 1 px) dropped as unusable SAM prompts.
 
 <!-- /RESULTS:ANNOTATION -->
 
@@ -99,9 +132,21 @@ segmentation dataset was worthless. So the pipeline measures polygon geometry
 directly — the fill ratio (polygon area ÷ its own bounding-box area) spikes at
 1.0 if masks are secretly rectangles.
 
+The distribution below centres near 0.75 with a median of 24 vertices per
+polygon: these are contours, not boxes. The one narrow spike sitting exactly on
+1.0 — mirrored by the 4-vertex spike in the right-hand plot — is the box
+fallback, and it contains 2,638 instances, matching the rejection count in the
+QC table above. The two plots and the table are derived independently, so their
+agreement is a consistency check on the whole pipeline rather than a
+restatement of one number.
+
 <!-- RESULTS:GEOMETRY -->
 
-> _Figures not yet run — `python scripts/06_report_figures.py`._
+![mask geometry](docs/mask_geometry.png)
+
+![annotation samples](docs/annotation_samples.jpg)
+
+![class distribution](docs/class_distribution.png)
 
 <!-- /RESULTS:GEOMETRY -->
 

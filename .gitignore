@@ -22,6 +22,10 @@ weights/
 # Benchmark scratch
 .benchmark_cache/
 
+# Per-image resume log — a working file for restartability, not a result.
+# The aggregated report (reports/annotation_qc.json) is what's committed.
+reports/annotation_log.jsonl
+
 # OS / editor
 .DS_Store
 Thumbs.db

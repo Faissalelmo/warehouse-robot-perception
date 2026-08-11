@@ -4,9 +4,14 @@ Defaults are tuned for a 6 GB laptop GPU (RTX 4050): YOLO11s-seg at
 640px with AMP fits in roughly 4.5 GB at batch 8. Raise --batch on a
 larger card.
 
+A full run takes hours on a laptop, so the script resumes by default: if
+a previous run left a `last.pt` in the same run directory, training picks
+up from that epoch instead of starting over. Pass --fresh to ignore it.
+
 Run:
-    python scripts/03_train.py --epochs 80
-    python scripts/03_train.py --epochs 3 --batch 4   # smoke test
+    python -u scripts/03_train.py --epochs 80
+    python -u scripts/03_train.py --epochs 3 --batch 4   # smoke test
+    python -u scripts/03_train.py --fresh                # ignore checkpoint
 """
 
 from __future__ import annotations
@@ -32,6 +37,8 @@ def main() -> int:
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--name", default="yolo11s-seg-loco")
     ap.add_argument("--patience", type=int, default=20)
+    ap.add_argument("--fresh", action="store_true",
+                    help="ignore any existing checkpoint and start over")
     args = ap.parse_args()
 
     if not args.data.exists():
@@ -40,24 +47,33 @@ def main() -> int:
 
     from ultralytics import YOLO
 
-    model = YOLO(args.model)
+    project = REPO_ROOT / "runs" / "segment"
+    last = project / args.name / "weights" / "last.pt"
 
-    model.train(
-        data=str(args.data),
-        epochs=args.epochs,
-        batch=args.batch,
-        imgsz=args.imgsz,
-        device=args.device,
-        workers=args.workers,
-        name=args.name,
-        patience=args.patience,
-        project=str(REPO_ROOT / "runs" / "segment"),
-        amp=True,          # half precision — required to fit 6 GB
-        cache=False,       # dataset is far larger than system RAM
-        pretrained=True,
-        seed=0,            # reproducible weights init / augmentation
-        plots=True,
-    )
+    if last.exists() and not args.fresh:
+        # Ultralytics restores optimizer state, epoch counter and the LR
+        # schedule from the checkpoint, so this continues the same run
+        # rather than fine-tuning the checkpoint as a fresh job.
+        print(f"Resuming from {last}", flush=True)
+        YOLO(str(last)).train(resume=True)
+    else:
+        YOLO(args.model).train(
+            data=str(args.data),
+            epochs=args.epochs,
+            batch=args.batch,
+            imgsz=args.imgsz,
+            device=args.device,
+            workers=args.workers,
+            name=args.name,
+            patience=args.patience,
+            project=str(project),
+            exist_ok=True,
+            amp=True,          # half precision — required to fit 6 GB
+            cache=False,       # dataset is far larger than system RAM
+            pretrained=True,
+            seed=0,            # reproducible weights init / augmentation
+            plots=True,
+        )
 
     print("\nEvaluating best weights on the held-out test split...")
     best = REPO_ROOT / "runs" / "segment" / args.name / "weights" / "best.pt"
