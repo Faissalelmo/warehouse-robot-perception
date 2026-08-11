@@ -26,6 +26,42 @@ DATA_YAML = REPO_ROOT / "data" / "processed" / "loco-seg" / "data.yaml"
 REPORTS = REPO_ROOT / "reports"
 
 
+def preflight() -> bool:
+    """Fail fast on a CPU-only torchvision.
+
+    A CPU torchvision imports fine and trains fine — it only dies at the
+    first validation pass, when NMS runs on GPU tensors. On this dataset
+    that is several minutes in, and `pip list` still reports the CUDA
+    version, so the cause is easy to misread. Exercising CUDA NMS up front
+    turns a confusing late crash into an immediate, actionable message.
+    """
+    import torch
+    import torchvision
+    from torchvision.ops import nms
+
+    if not torch.cuda.is_available():
+        print("CUDA is not available to torch — training would fall back to CPU.")
+        return False
+
+    try:
+        boxes = torch.tensor([[0., 0., 10., 10.], [1., 1., 11., 11.]], device="cuda")
+        nms(boxes, torch.tensor([0.9, 0.8], device="cuda"), 0.5)
+    except NotImplementedError:
+        print("torchvision has no CUDA kernels — validation would crash at "
+              "the first epoch boundary.")
+        print(f"  torch       {torch.__version__}")
+        print(f"  torchvision {torchvision.__version__} "
+              f"(cuda={torchvision.version.cuda})")
+        print("  fix: pip install --force-reinstall --no-deps torchvision "
+              "--index-url https://download.pytorch.org/whl/cu126")
+        return False
+
+    print(f"preflight ok — torch {torch.__version__}, "
+          f"torchvision {torchvision.__version__}, "
+          f"{torch.cuda.get_device_name(0)}", flush=True)
+    return True
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--model", default="yolo11s-seg.pt")
@@ -43,6 +79,9 @@ def main() -> int:
 
     if not args.data.exists():
         print(f"Missing {args.data} — run scripts/02_build_dataset.py first.")
+        return 1
+
+    if not preflight():
         return 1
 
     from ultralytics import YOLO

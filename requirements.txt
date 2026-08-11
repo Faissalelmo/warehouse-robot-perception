@@ -1,9 +1,20 @@
-# Core DL stack.
-# torch/torchvision are installed separately from the CUDA index so the
-# GPU build is used rather than the CPU wheels on PyPI:
+# Core DL stack — NOT listed here on purpose.
+#
+# torch and torchvision must be installed from the CUDA index BEFORE this
+# file, and must not appear in it:
+#
 #   pip install torch torchvision --index-url https://download.pytorch.org/whl/cu126
-torch>=2.6
-torchvision>=0.21
+#
+# Listing them here is actively harmful. pip resolves them against PyPI,
+# whose default wheels are CPU-only, and quietly overwrites the CUDA build's
+# files. The failure is nasty: `pip list` still reports +cu126 while the
+# imported module is +cpu, and training dies at the first validation pass
+# with "Could not run 'torchvision::nms' with arguments from the 'CUDA'
+# backend" -- long after the run looked healthy.
+#
+# Verify the install with:
+#   python -c "import torchvision; print(torchvision.version.cuda)"
+# It must print a CUDA version, not None.
 
 # YOLO11 (detection + segmentation), ByteTrack, SAM-family models,
 # and the ONNX/TensorRT export path all come from ultralytics.
