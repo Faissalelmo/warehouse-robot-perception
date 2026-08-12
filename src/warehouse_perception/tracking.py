@@ -65,10 +65,18 @@ def sequence_fps(frames: list[Path], default: float = 10.0) -> float:
 
 @dataclass
 class TrackStats:
-    """Stability proxies for one tracked sequence."""
+    """Stability proxies for one tracked sequence.
+
+    `detections` counts every box the detector produced, while
+    `tracked_detections` counts only those the tracker managed to attach
+    an ID to. Keeping them separate matters: conflating the two hides a
+    tracker that is silently dropping most of its input, which is exactly
+    the failure this project hit with ByteTrack under camera motion.
+    """
 
     frames: int = 0
-    detections: int = 0
+    detections: int = 0              # raw boxes from the detector
+    tracked_detections: int = 0      # boxes that received a track ID
     unique_track_ids: int = 0
     mean_track_length: float = 0.0
     median_track_length: float = 0.0
@@ -77,10 +85,16 @@ class TrackStats:
     fragmentation_events: int = 0    # track disappears then returns
     mean_ids_per_frame: float = 0.0
 
+    @property
+    def id_coverage(self) -> float:
+        return self.tracked_detections / self.detections if self.detections else 0.0
+
     def as_dict(self) -> dict:
         return {
             "frames": self.frames,
             "detections": self.detections,
+            "tracked_detections": self.tracked_detections,
+            "id_coverage": round(self.id_coverage, 4),
             "unique_track_ids": self.unique_track_ids,
             "mean_track_length_frames": round(self.mean_track_length, 2),
             "median_track_length_frames": round(self.median_track_length, 2),
@@ -101,11 +115,21 @@ class TrackStats:
 
 def summarise_tracks(
     per_frame_ids: list[list[int]],
+    per_frame_boxes: list[int] | None = None,
 ) -> TrackStats:
-    """Turn per-frame track-ID lists into stability proxies."""
+    """Turn per-frame track-ID lists into stability proxies.
+
+    `per_frame_boxes` is the raw detection count per frame. When omitted,
+    detections fall back to the ID count, which makes coverage read as
+    100% — accurate only if every box really was tracked.
+    """
     stats = TrackStats()
     stats.frames = len(per_frame_ids)
-    stats.detections = sum(len(ids) for ids in per_frame_ids)
+    stats.tracked_detections = sum(len(ids) for ids in per_frame_ids)
+    stats.detections = (
+        sum(per_frame_boxes) if per_frame_boxes is not None
+        else stats.tracked_detections
+    )
 
     seen_frames: dict[int, list[int]] = defaultdict(list)
     for frame_idx, ids in enumerate(per_frame_ids):
@@ -128,6 +152,6 @@ def summarise_tracks(
     stats.longest_track = max(lengths)
     stats.short_lived_tracks = sum(1 for n in lengths if n <= 2)
     stats.mean_ids_per_frame = (
-        stats.detections / stats.frames if stats.frames else 0.0
+        stats.tracked_detections / stats.frames if stats.frames else 0.0
     )
     return stats

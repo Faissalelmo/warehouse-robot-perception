@@ -1,0 +1,118 @@
+{
+  "sequence": "C:\\Users\\ASUS\\Desktop\\Projects\\warehouse-robot-perception\\data\\raw\\loco\\dataset\\subset-5\\2020-03-05_1\\Kinect\\color",
+  "frames": 195,
+  "conf": 0.25,
+  "imgsz": 640,
+  "fps_from_timestamps": 10.0,
+  "classes": {
+    "0": "forklift",
+    "1": "pallet",
+    "2": "pallet_truck",
+    "3": "small_load_carrier",
+    "4": "stillage"
+  },
+  "detector_baseline": {
+    "raw_detections": 4984,
+    "per_frame": 25.56,
+    "_note": "measured with predict(), not track(); ultralytics overwrites results.boxes with tracker output when tracking succeeds"
+  },
+  "trackers": {
+    "bytetrack": {
+      "config": "C:\\Users\\ASUS\\Desktop\\Projects\\warehouse-robot-perception\\configs\\trackers\\bytetrack.yaml",
+      "video": "C:\\Users\\ASUS\\Desktop\\Projects\\warehouse-robot-perception\\outputs\\tracking_demo_bytetrack.mp4",
+      "ablation_only": false,
+      "stats": {
+        "frames": 195,
+        "detections": 4984,
+        "tracked_detections": 464,
+        "id_coverage": 0.0931,
+        "unique_track_ids": 213,
+        "mean_track_length_frames": 2.18,
+        "median_track_length_frames": 1,
+        "longest_track_frames": 15,
+        "short_lived_tracks": 163,
+        "short_lived_fraction": 0.7653,
+        "fragmentation_events": 157,
+        "mean_ids_per_frame": 2.38,
+        "_note": "LOCO has no ground-truth track IDs; these are stability proxies computed from predicted tracks, not MOTA/IDF1."
+      }
+    },
+    "botsort": {
+      "config": "C:\\Users\\ASUS\\Desktop\\Projects\\warehouse-robot-perception\\configs\\trackers\\botsort.yaml",
+      "video": "C:\\Users\\ASUS\\Desktop\\Projects\\warehouse-robot-perception\\outputs\\tracking_demo_botsort.mp4",
+      "ablation_only": false,
+      "stats": {
+        "frames": 195,
+        "detections": 4984,
+        "tracked_detections": 888,
+        "id_coverage": 0.1782,
+        "unique_track_ids": 425,
+        "mean_track_length_frames": 2.09,
+        "median_track_length_frames": 2,
+        "longest_track_frames": 7,
+        "short_lived_tracks": 308,
+        "short_lived_fraction": 0.7247,
+        "fragmentation_events": 141,
+        "mean_ids_per_frame": 4.55,
+        "_note": "LOCO has no ground-truth track IDs; these are stability proxies computed from predicted tracks, not MOTA/IDF1."
+      }
+    },
+    "botsort_tuned": {
+      "config": "C:\\Users\\ASUS\\Desktop\\Projects\\warehouse-robot-perception\\configs\\trackers\\botsort_tuned.yaml",
+      "video": "C:\\Users\\ASUS\\Desktop\\Projects\\warehouse-robot-perception\\outputs\\tracking_demo_botsort_tuned.mp4",
+      "ablation_only": false,
+      "stats": {
+        "frames": 195,
+        "detections": 4984,
+        "tracked_detections": 1318,
+        "id_coverage": 0.2644,
+        "unique_track_ids": 373,
+        "mean_track_length_frames": 3.53,
+        "median_track_length_frames": 3,
+        "longest_track_frames": 16,
+        "short_lived_tracks": 171,
+        "short_lived_fraction": 0.4584,
+        "fragmentation_events": 339,
+        "mean_ids_per_frame": 6.76,
+        "_note": "LOCO has no ground-truth track IDs; these are stability proxies computed from predicted tracks, not MOTA/IDF1."
+      }
+    },
+    "botsort_tuned_noGMC": {
+      "config": "C:\\Users\\ASUS\\Desktop\\Projects\\warehouse-robot-perception\\configs\\trackers\\botsort_tuned_noGMC.yaml",
+      "video": "C:\\Users\\ASUS\\Desktop\\Projects\\warehouse-robot-perception\\outputs\\tracking_demo_botsort_tuned_noGMC.mp4",
+      "ablation_only": true,
+      "stats": {
+        "frames": 195,
+        "detections": 4984,
+        "tracked_detections": 1126,
+        "id_coverage": 0.2259,
+        "unique_track_ids": 167,
+        "mean_track_length_frames": 6.74,
+        "median_track_length_frames": 5,
+        "longest_track_frames": 32,
+        "short_lived_tracks": 52,
+        "short_lived_fraction": 0.3114,
+        "fragmentation_events": 554,
+        "mean_ids_per_frame": 5.77,
+        "_note": "LOCO has no ground-truth track IDs; these are stability proxies computed from predicted tracks, not MOTA/IDF1."
+      }
+    }
+  },
+  "selected": "botsort_tuned",
+  "selection_reason": "highest id_coverage \u2014 the fraction of detections the tracker actually attached an ID to",
+  "stats": {
+    "frames": 195,
+    "detections": 4984,
+    "tracked_detections": 1318,
+    "id_coverage": 0.2644,
+    "unique_track_ids": 373,
+    "mean_track_length_frames": 3.53,
+    "median_track_length_frames": 3,
+    "longest_track_frames": 16,
+    "short_lived_tracks": 171,
+    "short_lived_fraction": 0.4584,
+    "fragmentation_events": 339,
+    "mean_ids_per_frame": 6.76,
+    "_note": "LOCO has no ground-truth track IDs; these are stability proxies computed from predicted tracks, not MOTA/IDF1."
+  }
+}

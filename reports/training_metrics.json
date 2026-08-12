@@ -1,0 +1,24 @@
+{
+  "weights": "C:\\Users\\ASUS\\Desktop\\Projects\\warehouse-robot-perception\\runs\\segment\\yolo11s-seg-loco\\weights\\best.pt",
+  "imgsz": 640,
+  "epochs": 80,
+  "box": {
+    "mAP50": 0.6575,
+    "mAP50_95": 0.4036,
+    "precision": 0.7254,
+    "recall": 0.5933
+  },
+  "mask": {
+    "mAP50": 0.5712,
+    "mAP50_95": 0.3069,
+    "precision": 0.6892,
+    "recall": 0.5304
+  },
+  "per_class_mask_mAP50": {
+    "forklift": 0.5486,
+    "pallet": 0.4453,
+    "pallet_truck": 0.6107,
+    "small_load_carrier": 0.5314,
+    "stillage": 0.72
+  }
+}

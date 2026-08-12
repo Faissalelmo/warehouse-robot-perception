@@ -100,5 +100,42 @@ class TestSummariseTracks:
         assert "not MOTA" in summarise_tracks([[1]]).as_dict()["_note"]
 
 
+class TestIdCoverage:
+    """Regression tests for conflating detections with tracked detections.
+
+    The original implementation counted only ID-assigned boxes as
+    "detections", which reported 2.24 detections/frame on a sequence where
+    the detector was actually producing 25.6. That made a tracker dropping
+    90% of its input look like a weak detector.
+    """
+
+    def test_coverage_uses_raw_detection_denominator(self):
+        # 10 detections per frame, only 2 of which get IDs
+        ids = [[1, 2], [1, 2], [1, 2]]
+        boxes = [10, 10, 10]
+        d = summarise_tracks(ids, boxes).as_dict()
+        assert d["detections"] == 30
+        assert d["tracked_detections"] == 6
+        assert d["id_coverage"] == pytest.approx(0.2)
+
+    def test_coverage_is_one_when_all_tracked(self):
+        d = summarise_tracks([[1, 2], [1, 2]], [2, 2]).as_dict()
+        assert d["id_coverage"] == pytest.approx(1.0)
+
+    def test_missing_box_counts_fall_back_to_ids(self):
+        """Without a detector baseline, coverage cannot be known and must
+        not silently report a made-up number."""
+        d = summarise_tracks([[1, 2], [1]]).as_dict()
+        assert d["detections"] == d["tracked_detections"] == 3
+        assert d["id_coverage"] == pytest.approx(1.0)
+
+    def test_zero_detections_does_not_divide_by_zero(self):
+        assert summarise_tracks([[], []], [0, 0]).as_dict()["id_coverage"] == 0.0
+
+    def test_mean_ids_per_frame_counts_tracked_not_raw(self):
+        d = summarise_tracks([[1, 2], [1, 2]], [50, 50]).as_dict()
+        assert d["mean_ids_per_frame"] == pytest.approx(2.0)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
