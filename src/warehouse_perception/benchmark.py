@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import statistics as st
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 
@@ -40,6 +40,13 @@ class LatencyResult:
     # crowded one.
     scene: str = "default"
     scene_instances: int = 0
+    # Populated when several interleaved repeats were collapsed to a median.
+    # spread_pct is the honest error bar: on a thermally-constrained laptop
+    # GPU it is routinely large enough to swallow small backend differences,
+    # and publishing a ranking without it invites over-reading noise.
+    repeats: int = 1
+    spread_pct: float = 0.0
+    all_means_ms: list = field(default_factory=list)
 
     def as_dict(self) -> dict:
         d = {
@@ -47,6 +54,9 @@ class LatencyResult:
             "precision": self.precision,
             "scene": self.scene,
             "scene_instances": self.scene_instances,
+            "repeats": self.repeats,
+            "spread_pct": self.spread_pct,
+            "all_means_ms": self.all_means_ms,
             "iterations": self.iterations,
             "mean_ms": round(self.mean_ms, 2),
             "p50_ms": round(self.p50_ms, 2),

@@ -18,7 +18,11 @@ stillages, forklifts and pallet trucks**.
 | precision | 0.689 | 0.725 |
 | recall | 0.530 | 0.593 |
 
-_YOLO11s-seg, 640px, evaluated on the held-out test split._
+_YOLO11s-seg, 640px, evaluated on the held-out test split with ultralytics' default rectangular batching (`rect=True`)._
+
+_The deployment benchmark below reports 0.5850 for the same weights because it forces `rect=False` (square letterbox) so PyTorch and the fixed-shape exported engines see identical preprocessing. Same model, different evaluation protocol — not a discrepancy._
+
+Recommended deployment backend **tensorrt fp16** on `NVIDIA GeForce RTX 4050 Laptop GPU` — the fastest option that preserves accuracy: **15.2 ms** (66 FPS) on the typical frame (20 objects), 2.68× PyTorch FP32; **31.3 ms** (32 FPS) on the dense frame (272 objects), 1.86× PyTorch FP32.
 
 <!-- /RESULTS:HERO -->
 
@@ -239,7 +243,50 @@ Selected: **botsort_tuned** — highest id_coverage — the fraction of detectio
 
 <!-- RESULTS:BENCHMARK -->
 
-> _Benchmark not yet run — `python scripts/05_export_benchmark.py`._
+### Deployment latency
+
+`NVIDIA GeForce RTX 4050 Laptop GPU`, 640×640, batch 1, 120 timed iterations after 25 warmup.
+
+Measured on two real val frames — **typical** (20 instances), **dense** (272 instances) — because post-processing cost scales with how many objects are in view. A single frame cannot describe both steady state and the tail a frame deadline has to survive.
+
+Each cell is the **median of 3 interleaved repeats**, with `spread` giving the gap between the fastest and slowest repeat. Interleaving matters on a thermally-constrained laptop GPU: running each backend to completion in turn would confound backend with time, measuring whichever ran last on the hottest GPU. The spread is published because it is frequently larger than the gaps between neighbouring rows — differences smaller than it should not be read as a ranking.
+
+**typical** — 20 instances
+
+| backend | precision | median ms | spread | p95 ms | FPS | vs PyTorch FP32 |
+|---|---|---|---|---|---|---|
+| tensorrt | fp16 | 15.15 | ±15.0% | 19.26 | 66 | 2.68× |
+| tensorrt | int8 | 18.69 | ±17.5% | 22.80 | 54 | 2.17× |
+| onnxruntime | fp32 | 26.56 | ±13.8% | 30.35 | 38 | 1.53× |
+| pytorch | fp32 | 40.63 | ±14.7% | 50.97 | 25 | 1.00× |
+| pytorch | fp16 | 43.71 | ±5.9% | 54.41 | 23 | 0.93× |
+
+**dense** — 272 instances
+
+| backend | precision | median ms | spread | p95 ms | FPS | vs PyTorch FP32 |
+|---|---|---|---|---|---|---|
+| tensorrt | int8 | 30.69 | ±2.7% | 35.86 | 33 | 1.90× |
+| tensorrt | fp16 | 31.32 | ±5.5% | 39.52 | 32 | 1.86× |
+| onnxruntime | fp32 | 42.76 | ±9.1% | 51.60 | 23 | 1.36× |
+| pytorch | fp32 | 58.32 | ±6.2% | 70.95 | 17 | 1.00× |
+| pytorch | fp16 | 62.31 | ±3.2% | 76.28 | 16 | 0.94× |
+
+Accuracy after export and quantisation, re-measured on the held-out test split — a speedup that loses the pallets is not a speedup:
+
+| backend | mask mAP@50 | box mAP@50 |
+|---|---|---|
+| pytorch-fp32 | 0.5850 | 0.6624 |
+| onnxruntime-fp32 | 0.5850 (+0.0000) | 0.6624 |
+| tensorrt-fp16 | 0.5864 (+0.0014) | 0.6623 |
+| tensorrt-int8 | 0.5351 (-0.0499) | 0.6230 |
+
+**INT8 is not worth it on this model.** It costs 0.0513 mask mAP@50 (8.7% relative) against FP16, while its latency advantage sits inside the measurement spread — the two swap places between the typical and dense scenes. FP16 is effectively lossless here and is the deployment choice.
+
+The reason INT8 gains so little is worth stating: at these object counts the cost is dominated by NMS and mask decoding, not by convolution arithmetic. Quantising the backbone optimises something that is not the bottleneck. The next real latency win would come from post-processing or a `max_det` cap, not from lower precision.
+
+_All backends validated with rect=False so every one sees the same square-letterbox preprocessing. Ultralytics defaults PyTorch validation to rect=True (per-batch aspect ratio) while exported engines are fixed-square; comparing across that difference made the exports appear ~1.4 mAP better than their own source model. With preprocessing matched, PyTorch and ONNX Runtime agree to four decimal places (0.5850 mask mAP50)._
+
+_Each timing brackets the call with torch.cuda.synchronize() and discards warmup iterations. Latency is end-to-end predict() including pre/post-processing, not raw kernel time. Speedups are computed against PyTorch FP32 within the same scene._
 
 <!-- /RESULTS:BENCHMARK -->
 

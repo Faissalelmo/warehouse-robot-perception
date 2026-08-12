@@ -1,0 +1,358 @@
+{
+  "gpu": "NVIDIA GeForce RTX 4050 Laptop GPU",
+  "imgsz": 640,
+  "iterations": 120,
+  "warmup": 25,
+  "weights": "C:\\Users\\ASUS\\Desktop\\Projects\\warehouse-robot-perception\\runs\\segment\\yolo11s-seg-loco\\weights\\best.pt",
+  "scenes": {
+    "typical": {
+      "file": "dataset_subset-1_1564564528.6197133.jpg",
+      "instances": 20
+    },
+    "dense": {
+      "file": "RealSense_0_1579163957100,41.jpg",
+      "instances": 272
+    }
+  },
+  "benchmark_input": "real warehouse frames from the val split, resized to imgsz. Synthetic noise is deliberately avoided: it yields no detections, so NMS and mask decoding do almost no work and every backend reads faster than it is.",
+  "backends": [
+    {
+      "backend": "pytorch",
+      "precision": "fp32",
+      "scene": "typical",
+      "scene_instances": 20,
+      "repeats": 3,
+      "spread_pct": 14.7,
+      "all_means_ms": [
+        39.79,
+        40.63,
+        45.64
+      ],
+      "iterations": 120,
+      "mean_ms": 40.63,
+      "p50_ms": 39.05,
+      "p90_ms": 49.1,
+      "p95_ms": 50.97,
+      "p99_ms": 54.09,
+      "min_ms": 32.64,
+      "max_ms": 54.48,
+      "std_ms": 5.73,
+      "fps": 24.6,
+      "peak_vram_mb": 477.7,
+      "speedup_vs_pytorch_fp32": 1.0,
+      "accuracy": {
+        "box_mAP50": 0.6624,
+        "box_mAP50_95": 0.4009,
+        "mask_mAP50": 0.585,
+        "mask_mAP50_95": 0.3111
+      }
+    },
+    {
+      "backend": "pytorch",
+      "precision": "fp32",
+      "scene": "dense",
+      "scene_instances": 272,
+      "repeats": 3,
+      "spread_pct": 6.2,
+      "all_means_ms": [
+        55.87,
+        58.32,
+        59.32
+      ],
+      "iterations": 120,
+      "mean_ms": 58.32,
+      "p50_ms": 58.05,
+      "p90_ms": 67.69,
+      "p95_ms": 70.95,
+      "p99_ms": 72.92,
+      "min_ms": 48.51,
+      "max_ms": 76.71,
+      "std_ms": 6.67,
+      "fps": 17.1,
+      "peak_vram_mb": 872.7,
+      "speedup_vs_pytorch_fp32": 1.0,
+      "accuracy": {
+        "box_mAP50": 0.6624,
+        "box_mAP50_95": 0.4009,
+        "mask_mAP50": 0.585,
+        "mask_mAP50_95": 0.3111
+      }
+    },
+    {
+      "backend": "pytorch",
+      "precision": "fp16",
+      "scene": "typical",
+      "scene_instances": 20,
+      "repeats": 3,
+      "spread_pct": 5.9,
+      "all_means_ms": [
+        41.57,
+        43.71,
+        44.04
+      ],
+      "iterations": 120,
+      "mean_ms": 43.71,
+      "p50_ms": 44.38,
+      "p90_ms": 51.5,
+      "p95_ms": 54.41,
+      "p99_ms": 56.38,
+      "min_ms": 33.66,
+      "max_ms": 57.95,
+      "std_ms": 6.11,
+      "fps": 22.9,
+      "peak_vram_mb": 455.7,
+      "speedup_vs_pytorch_fp32": 0.93,
+      "accuracy": {
+        "box_mAP50": 0.6624,
+        "box_mAP50_95": 0.4009,
+        "mask_mAP50": 0.585,
+        "mask_mAP50_95": 0.3111
+      }
+    },
+    {
+      "backend": "pytorch",
+      "precision": "fp16",
+      "scene": "dense",
+      "scene_instances": 272,
+      "repeats": 3,
+      "spread_pct": 3.2,
+      "all_means_ms": [
+        60.59,
+        62.31,
+        62.52
+      ],
+      "iterations": 120,
+      "mean_ms": 62.31,
+      "p50_ms": 61.35,
+      "p90_ms": 72.67,
+      "p95_ms": 76.28,
+      "p99_ms": 77.22,
+      "min_ms": 51.57,
+      "max_ms": 77.7,
+      "std_ms": 7.32,
+      "fps": 16.0,
+      "peak_vram_mb": 868.0,
+      "speedup_vs_pytorch_fp32": 0.94,
+      "accuracy": {
+        "box_mAP50": 0.6624,
+        "box_mAP50_95": 0.4009,
+        "mask_mAP50": 0.585,
+        "mask_mAP50_95": 0.3111
+      }
+    },
+    {
+      "backend": "onnxruntime",
+      "precision": "fp32",
+      "scene": "typical",
+      "scene_instances": 20,
+      "repeats": 3,
+      "spread_pct": 13.8,
+      "all_means_ms": [
+        23.79,
+        26.56,
+        27.07
+      ],
+      "iterations": 120,
+      "mean_ms": 26.56,
+      "p50_ms": 27.06,
+      "p90_ms": 29.44,
+      "p95_ms": 30.35,
+      "p99_ms": 34.33,
+      "min_ms": 20.17,
+      "max_ms": 35.06,
+      "std_ms": 2.76,
+      "fps": 37.7,
+      "peak_vram_mb": 289.6,
+      "speedup_vs_pytorch_fp32": 1.53,
+      "accuracy": {
+        "box_mAP50": 0.6624,
+        "box_mAP50_95": 0.4008,
+        "mask_mAP50": 0.585,
+        "mask_mAP50_95": 0.3111
+      }
+    },
+    {
+      "backend": "onnxruntime",
+      "precision": "fp32",
+      "scene": "dense",
+      "scene_instances": 272,
+      "repeats": 3,
+      "spread_pct": 9.1,
+      "all_means_ms": [
+        39.39,
+        42.76,
+        42.98
+      ],
+      "iterations": 120,
+      "mean_ms": 42.76,
+      "p50_ms": 42.45,
+      "p90_ms": 48.63,
+      "p95_ms": 51.6,
+      "p99_ms": 57.67,
+      "min_ms": 34.41,
+      "max_ms": 61.09,
+      "std_ms": 4.81,
+      "fps": 23.4,
+      "peak_vram_mb": 695.4,
+      "speedup_vs_pytorch_fp32": 1.36,
+      "accuracy": {
+        "box_mAP50": 0.6624,
+        "box_mAP50_95": 0.4008,
+        "mask_mAP50": 0.585,
+        "mask_mAP50_95": 0.3111
+      }
+    },
+    {
+      "backend": "tensorrt",
+      "precision": "fp16",
+      "scene": "typical",
+      "scene_instances": 20,
+      "repeats": 3,
+      "spread_pct": 15.0,
+      "all_means_ms": [
+        15.04,
+        15.15,
+        17.3
+      ],
+      "iterations": 120,
+      "mean_ms": 15.15,
+      "p50_ms": 14.25,
+      "p90_ms": 18.53,
+      "p95_ms": 19.26,
+      "p99_ms": 21.84,
+      "min_ms": 12.34,
+      "max_ms": 25.08,
+      "std_ms": 2.36,
+      "fps": 66.0,
+      "peak_vram_mb": 452.0,
+      "speedup_vs_pytorch_fp32": 2.68,
+      "accuracy": {
+        "box_mAP50": 0.6623,
+        "box_mAP50_95": 0.4009,
+        "mask_mAP50": 0.5864,
+        "mask_mAP50_95": 0.313
+      }
+    },
+    {
+      "backend": "tensorrt",
+      "precision": "fp16",
+      "scene": "dense",
+      "scene_instances": 272,
+      "repeats": 3,
+      "spread_pct": 5.5,
+      "all_means_ms": [
+        30.97,
+        31.32,
+        32.66
+      ],
+      "iterations": 120,
+      "mean_ms": 31.32,
+      "p50_ms": 30.2,
+      "p90_ms": 35.89,
+      "p95_ms": 39.52,
+      "p99_ms": 43.47,
+      "min_ms": 27.09,
+      "max_ms": 44.71,
+      "std_ms": 3.52,
+      "fps": 31.9,
+      "peak_vram_mb": 860.2,
+      "speedup_vs_pytorch_fp32": 1.86,
+      "accuracy": {
+        "box_mAP50": 0.6623,
+        "box_mAP50_95": 0.4009,
+        "mask_mAP50": 0.5864,
+        "mask_mAP50_95": 0.313
+      }
+    },
+    {
+      "backend": "tensorrt",
+      "precision": "int8",
+      "scene": "typical",
+      "scene_instances": 20,
+      "repeats": 3,
+      "spread_pct": 17.5,
+      "all_means_ms": [
+        15.91,
+        18.69,
+        18.69
+      ],
+      "iterations": 120,
+      "mean_ms": 18.69,
+      "p50_ms": 19.01,
+      "p90_ms": 21.68,
+      "p95_ms": 22.8,
+      "p99_ms": 27.13,
+      "min_ms": 13.0,
+      "max_ms": 28.38,
+      "std_ms": 2.83,
+      "fps": 53.5,
+      "peak_vram_mb": 459.0,
+      "speedup_vs_pytorch_fp32": 2.17,
+      "accuracy": {
+        "box_mAP50": 0.623,
+        "box_mAP50_95": 0.3578,
+        "mask_mAP50": 0.5351,
+        "mask_mAP50_95": 0.2629
+      }
+    },
+    {
+      "backend": "tensorrt",
+      "precision": "int8",
+      "scene": "dense",
+      "scene_instances": 272,
+      "repeats": 3,
+      "spread_pct": 2.7,
+      "all_means_ms": [
+        30.59,
+        30.69,
+        31.42
+      ],
+      "iterations": 120,
+      "mean_ms": 30.69,
+      "p50_ms": 29.87,
+      "p90_ms": 35.21,
+      "p95_ms": 35.86,
+      "p99_ms": 39.23,
+      "min_ms": 26.32,
+      "max_ms": 46.84,
+      "std_ms": 3.31,
+      "fps": 32.6,
+      "peak_vram_mb": 836.7,
+      "speedup_vs_pytorch_fp32": 1.9,
+      "accuracy": {
+        "box_mAP50": 0.623,
+        "box_mAP50_95": 0.3578,
+        "mask_mAP50": 0.5351,
+        "mask_mAP50_95": 0.2629
+      }
+    }
+  ],
+  "accuracy_by_backend": {
+    "pytorch-fp32": {
+      "box_mAP50": 0.6624,
+      "box_mAP50_95": 0.4009,
+      "mask_mAP50": 0.585,
+      "mask_mAP50_95": 0.3111
+    },
+    "onnxruntime-fp32": {
+      "box_mAP50": 0.6624,
+      "box_mAP50_95": 0.4008,
+      "mask_mAP50": 0.585,
+      "mask_mAP50_95": 0.3111
+    },
+    "tensorrt-fp16": {
+      "box_mAP50": 0.6623,
+      "box_mAP50_95": 0.4009,
+      "mask_mAP50": 0.5864,
+      "mask_mAP50_95": 0.313
+    },
+    "tensorrt-int8": {
+      "box_mAP50": 0.623,
+      "box_mAP50_95": 0.3578,
+      "mask_mAP50": 0.5351,
+      "mask_mAP50_95": 0.2629
+    }
+  },
+  "_methodology": "Each timing brackets the call with torch.cuda.synchronize() and discards warmup iterations. Latency is end-to-end predict() including pre/post-processing, not raw kernel time. Speedups are computed against PyTorch FP32 within the same scene.",
+  "_accuracy_methodology": "All backends validated with rect=False so every one sees the same square-letterbox preprocessing. Ultralytics defaults PyTorch validation to rect=True (per-batch aspect ratio) while exported engines are fixed-square; comparing across that difference made the exports appear ~1.4 mAP better than their own source model. With preprocessing matched, PyTorch and ONNX Runtime agree to four decimal places (0.5850 mask mAP50)."
+}

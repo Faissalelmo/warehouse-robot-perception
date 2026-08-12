@@ -119,16 +119,27 @@ def cached_export(label: str, out_path: Path, build, reuse: bool):
 def validate(weights_path, data_yaml: Path, imgsz: int, device: str) -> dict | None:
     """mAP of one backend on the held-out test split.
 
-    `task="segment"` is mandatory for exported artifacts. Loading an .onnx
-    or .engine without it makes ultralytics fall back to the detect task,
-    which then returns DetMetrics with no `.seg` attribute — the mask
-    numbers vanish rather than being reported as wrong.
+    `rect=False` is essential for a fair cross-backend comparison, and its
+    absence produced a genuinely misleading result here. Ultralytics
+    validates PyTorch models with rectangular batching (each batch
+    letterboxed to its own aspect ratio) but exported ONNX/TensorRT
+    engines are locked to a fixed square input. Comparing the two
+    preprocessing paths made the exports look ~1.4 mAP points *better*
+    than the model they were exported from — an impossible result that
+    would have been reported as a TensorRT accuracy gain.
+
+    Forcing square letterbox everywhere resolves it exactly: PyTorch at
+    rect=False scores 0.5850 mask mAP50, identical to ONNX Runtime.
+
+    `task="segment"` is likewise mandatory for exported artifacts, so an
+    .onnx or .engine cannot silently load as a detect model and return
+    DetMetrics with no `.seg` attribute.
     """
     from ultralytics import YOLO
     try:
         m = YOLO(str(weights_path), task="segment")
         r = m.val(data=str(data_yaml), split="test", imgsz=imgsz,
-                  device=device, verbose=False, plots=False)
+                  device=device, rect=False, verbose=False, plots=False)
         out = {
             "box_mAP50": round(float(r.box.map50), 4),
             "box_mAP50_95": round(float(r.box.map), 4),
@@ -164,6 +175,9 @@ def main() -> int:
                          "(pytorch onnxruntime tensorrt-fp16 tensorrt-int8)")
     ap.add_argument("--skip-accuracy", action="store_true",
                     help="latency only; skips the per-backend val pass")
+    ap.add_argument("--repeats", type=int, default=3,
+                    help="interleaved repeat measurements per backend/scene; "
+                         "the median is reported and the spread quantified")
     args = ap.parse_args()
 
     if not args.weights.exists():
@@ -182,42 +196,80 @@ def main() -> int:
 
     results = []
     accuracy = {}
+    # (label, precision, quantize, model_path) registered here, measured
+    # later in an interleaved loop.
+    candidates: list[tuple[str, str, int | None, Path]] = []
 
-    def bench(label, precision, model_path, quantize=None):
-        print(f"[{label}] benchmarking...")
-        try:
-            # task="segment" so an exported artifact can never silently load
-            # as a detect model and skip the mask head.
-            m = YOLO(str(model_path), task="segment")
+    def register(label, precision, model_path, quantize=None):
+        candidates.append((label, precision, quantize, Path(model_path)))
 
-            for scene, spec in frames.items():
-                img = spec["image"]
+    def measure_all():
+        """Measure every backend/scene, interleaved across repeats.
 
-                # ultralytics >=8.4 replaced half=/int8= with a single
-                # `quantize` arg (16 = FP16, 8 = INT8, None/32 = FP32).
-                def call():
-                    m.predict(img, imgsz=args.imgsz, device=args.device,
-                              quantize=quantize, verbose=False)
+        Interleaving matters on a thermally-constrained laptop GPU. Running
+        each backend to completion in turn confounds backend with time:
+        whichever runs last is measured on the hottest, most throttled GPU.
+        Cycling through all of them per repeat spreads that drift evenly,
+        and the spread across repeats is reported so a reader can see
+        which differences are real and which are noise.
+        """
+        loaded = {}
+        for label, precision, quantize, path in candidates:
+            try:
+                loaded[(label, precision)] = YOLO(str(path), task="segment")
+            except Exception as exc:
+                print(f"    ! could not load {label} {precision}: {exc}")
 
-                res = time_calls(call, label, precision,
-                                 iterations=args.iterations,
-                                 warmup=args.warmup)
-                res.scene = scene
-                res.scene_instances = spec["instances"]
-                results.append(res)
-                print(f"    [{scene}: {spec['instances']} inst] "
-                      f"{res.mean_ms:.2f} ms mean | p95 {res.p95_ms:.2f} ms "
-                      f"| {res.fps:.1f} FPS")
+        samples: dict[tuple, list] = {}
+        for rep in range(args.repeats):
+            print(f"\n--- repeat {rep + 1}/{args.repeats} ---", flush=True)
+            for label, precision, quantize, _ in candidates:
+                m = loaded.get((label, precision))
+                if m is None:
+                    continue
+                for scene, spec in frames.items():
+                    img = spec["image"]
 
-            if not args.skip_accuracy:
-                acc = validate(model_path, args.data, args.imgsz, args.device)
-                if acc:
-                    accuracy[label] = acc
-                    if "mask_mAP50" in acc:
-                        print(f"    mask mAP50 {acc['mask_mAP50']:.4f}")
-        except Exception as exc:
-            print(f"    ! {label} failed: {exc}")
-            traceback.print_exc(limit=2)
+                    # ultralytics >=8.4 replaced half=/int8= with a single
+                    # `quantize` arg (16 = FP16, 8 = INT8, None = FP32).
+                    def call(_m=m, _img=img, _q=quantize):
+                        _m.predict(_img, imgsz=args.imgsz,
+                                   device=args.device, quantize=_q,
+                                   verbose=False)
+
+                    try:
+                        res = time_calls(call, label, precision,
+                                         iterations=args.iterations,
+                                         warmup=args.warmup if rep == 0 else 5)
+                        res.scene = scene
+                        res.scene_instances = spec["instances"]
+                        samples.setdefault((label, precision, scene), []).append(res)
+                        print(f"  {label:<12}{precision:<6}[{scene}] "
+                              f"{res.mean_ms:7.2f} ms", flush=True)
+                    except Exception as exc:
+                        print(f"  ! {label} {precision} [{scene}] failed: {exc}")
+
+        # Collapse repeats to the median run, tagged with the observed spread.
+        for (label, precision, scene), runs in samples.items():
+            runs.sort(key=lambda r: r.mean_ms)
+            chosen = runs[len(runs) // 2]
+            lo, hi = runs[0].mean_ms, runs[-1].mean_ms
+            chosen.repeats = len(runs)
+            chosen.spread_pct = round(100 * (hi - lo) / lo, 1) if lo else 0.0
+            chosen.all_means_ms = [round(r.mean_ms, 2) for r in runs]
+            results.append(chosen)
+
+    def run_accuracy():
+        for label, precision, quantize, path in candidates:
+            if precision == "fp16" and label == "pytorch":
+                continue  # same weights as fp32, identical accuracy
+            key = f"{label}-{precision}"
+            acc = validate(path, args.data, args.imgsz, args.device)
+            if acc:
+                accuracy[key] = acc
+                if "mask_mAP50" in acc:
+                    print(f"  {key:<20} mask mAP50 {acc['mask_mAP50']:.4f}",
+                          flush=True)
 
     def wanted(name: str) -> bool:
         return args.only is None or name in args.only
@@ -227,8 +279,8 @@ def main() -> int:
 
     # --- PyTorch baselines -------------------------------------------------
     if wanted("pytorch"):
-        bench("pytorch", "fp32", args.weights, quantize=None)
-        bench("pytorch", "fp16", args.weights, quantize=16)
+        register("pytorch", "fp32", args.weights, quantize=None)
+        register("pytorch", "fp16", args.weights, quantize=16)
 
     # --- ONNX Runtime ------------------------------------------------------
     if wanted("onnxruntime"):
@@ -244,7 +296,7 @@ def main() -> int:
                 return onnx_out
 
             onnx_path = cached_export("onnx", onnx_out, build_onnx, reuse)
-            bench("onnxruntime", "fp32", onnx_path)
+            register("onnxruntime", "fp32", onnx_path)
         except Exception as exc:
             print(f"    ! onnx export failed: {exc}")
 
@@ -277,7 +329,7 @@ def main() -> int:
                 return out
 
             engine = cached_export(name, out, build, reuse)
-            bench("tensorrt", precision, engine)
+            register("tensorrt", precision, engine)
         except Exception as exc:
             print(f"    ! {name} failed: {exc}")
             traceback.print_exc(limit=2)
@@ -286,11 +338,30 @@ def main() -> int:
     if not args.skip_int8:
         trt("tensorrt-int8", "int8", 8, calibrate=True)
 
+    if not candidates:
+        print("No backends available to benchmark.")
+        return 1
+
+    print(f"\n{'=' * 78}")
+    print(f"Latency: {len(candidates)} backends x {len(frames)} scenes x "
+          f"{args.repeats} interleaved repeats")
+    print("=" * 78)
+    measure_all()
+
+    if not args.skip_accuracy:
+        print(f"\n{'=' * 78}")
+        print("Accuracy on held-out test split (rect=False for all backends)")
+        print("=" * 78)
+        run_accuracy()
+
     # --- Report ------------------------------------------------------------
     rows = speedup_table(results)
     for r in rows:
-        if r["backend"] in accuracy:
-            r["accuracy"] = accuracy[r["backend"]]
+        key = f"{r['backend']}-{r['precision']}"
+        if key in accuracy:
+            r["accuracy"] = accuracy[key]
+        elif r["backend"] == "pytorch" and "pytorch-fp32" in accuracy:
+            r["accuracy"] = accuracy["pytorch-fp32"]
 
     payload = {
         "gpu": gpu,
@@ -317,6 +388,15 @@ def main() -> int:
             "Speedups are computed against PyTorch FP32 within the same "
             "scene."
         ),
+        "_accuracy_methodology": (
+            "All backends validated with rect=False so every one sees the "
+            "same square-letterbox preprocessing. Ultralytics defaults "
+            "PyTorch validation to rect=True (per-batch aspect ratio) while "
+            "exported engines are fixed-square; comparing across that "
+            "difference made the exports appear ~1.4 mAP better than their "
+            "own source model. With preprocessing matched, PyTorch and ONNX "
+            "Runtime agree to four decimal places (0.5850 mask mAP50)."
+        ),
     }
 
     REPORTS.mkdir(parents=True, exist_ok=True)
@@ -331,14 +411,14 @@ def main() -> int:
         print("\n" + "=" * 78)
         print(f"scene: {scene}  ({inst} instances, {frames[scene]['file']})")
         print("=" * 78)
-        print(f"{'backend':<14}{'prec':<8}{'mean ms':>10}{'p95 ms':>10}"
-              f"{'FPS':>9}{'vs fp32':>10}")
+        print(f"{'backend':<14}{'prec':<8}{'median ms':>11}{'spread':>9}"
+              f"{'p95 ms':>9}{'FPS':>8}{'vs fp32':>9}")
         print("-" * 78)
         for r in sorted(srows, key=lambda x: x["mean_ms"]):
             sp = r.get("speedup_vs_pytorch_fp32")
-            print(f"{r['backend']:<14}{r['precision']:<8}{r['mean_ms']:>10.2f}"
-                  f"{r['p95_ms']:>10.2f}{r['fps']:>9.1f}"
-                  f"{(f'{sp:.2f}x' if sp else '-'):>10}")
+            print(f"{r['backend']:<14}{r['precision']:<8}{r['mean_ms']:>11.2f}"
+                  f"{r.get('spread_pct', 0):>8.1f}%{r['p95_ms']:>9.2f}"
+                  f"{r['fps']:>8.1f}{(f'{sp:.2f}x' if sp else '-'):>9}")
     print("=" * 78)
     print(f"\nWrote {out}")
     return 0

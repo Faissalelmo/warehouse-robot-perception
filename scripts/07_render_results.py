@@ -56,18 +56,58 @@ def render_hero() -> str:
         f"| precision | {mask['precision']:.3f} | {box['precision']:.3f} |",
         f"| recall | {mask['recall']:.3f} | {box['recall']:.3f} |",
         "",
-        f"_YOLO11s-seg, {train['imgsz']}px, evaluated on the held-out test split._",
+        f"_YOLO11s-seg, {train['imgsz']}px, evaluated on the held-out test "
+        f"split with ultralytics' default rectangular batching (`rect=True`)._",
     ]
 
-    if bench and bench.get("backends"):
-        fastest = min(bench["backends"], key=lambda r: r["mean_ms"])
-        slowest = max(bench["backends"], key=lambda r: r["mean_ms"])
+    bench_acc = ((bench or {}).get("accuracy_by_backend") or {}).get("pytorch-fp32")
+    if bench_acc and "mask_mAP50" in bench_acc:
         lines += [
             "",
-            f"Fastest backend: **{fastest['backend']} {fastest['precision']}** "
-            f"at **{fastest['mean_ms']:.2f} ms** ({fastest['fps']:.0f} FPS) on "
-            f"{bench['gpu']} — {slowest['mean_ms'] / fastest['mean_ms']:.2f}× "
-            f"faster than {slowest['backend']} {slowest['precision']}.",
+            f"_The deployment benchmark below reports "
+            f"{bench_acc['mask_mAP50']:.4f} for the same weights because it "
+            f"forces `rect=False` (square letterbox) so PyTorch and the "
+            f"fixed-shape exported engines see identical preprocessing. Same "
+            f"model, different evaluation protocol — not a discrepancy._",
+        ]
+
+    if bench and bench.get("backends"):
+        # Compare only within a scene. Latency depends strongly on how many
+        # objects are in frame, so pairing a backend measured on a sparse
+        # frame against one measured on a crowded frame would manufacture a
+        # speedup out of the input rather than the backend.
+        by_scene: dict[str, list[dict]] = {}
+        for r in bench["backends"]:
+            by_scene.setdefault(r.get("scene", "default"), []).append(r)
+
+        # Report the *recommended* backend, not merely the fastest cell.
+        # TensorRT FP16 is chosen because it is the fastest option that
+        # preserves accuracy; INT8 occasionally edges it on latency but
+        # only inside the measurement spread, and it costs ~8% mAP.
+        def pick(rows):
+            return (next((r for r in rows if r["backend"] == "tensorrt"
+                          and r["precision"] == "fp16"), None)
+                    or min(rows, key=lambda r: r["mean_ms"]))
+
+        chosen = pick(bench["backends"])
+        parts = []
+        for scene, rows in by_scene.items():
+            sel = pick(rows)
+            base = next((r for r in rows if r["backend"] == "pytorch"
+                         and r["precision"] == "fp32"), None)
+            inst = sel.get("scene_instances")
+            frag = (f"**{sel['mean_ms']:.1f} ms** ({sel['fps']:.0f} FPS) on the "
+                    f"{scene} frame"
+                    + (f" ({inst} objects)" if inst else ""))
+            if base:
+                frag += f", {base['mean_ms'] / sel['mean_ms']:.2f}× PyTorch FP32"
+            parts.append(frag)
+
+        lines += [
+            "",
+            f"Recommended deployment backend **{chosen['backend']} "
+            f"{chosen['precision']}** on `{bench['gpu']}` — the fastest option "
+            f"that preserves accuracy: " + "; ".join(parts) + ".",
         ]
     return "\n".join(lines)
 
@@ -255,11 +295,21 @@ def render_benchmark() -> str:
         desc = ", ".join(
             f"**{k}** ({v['instances']} instances)" for k, v in scenes.items()
         )
+        reps = max((r.get("repeats", 1) for r in b["backends"]), default=1)
         lines += [
             f"Measured on two real val frames — {desc} — because "
             f"post-processing cost scales with how many objects are in view. "
             f"A single frame cannot describe both steady state and the tail a "
             f"frame deadline has to survive.",
+            "",
+            f"Each cell is the **median of {reps} interleaved repeats**, with "
+            f"`spread` giving the gap between the fastest and slowest repeat. "
+            f"Interleaving matters on a thermally-constrained laptop GPU: "
+            f"running each backend to completion in turn would confound "
+            f"backend with time, measuring whichever ran last on the hottest "
+            f"GPU. The spread is published because it is frequently larger "
+            f"than the gaps between neighbouring rows — differences smaller "
+            f"than it should not be read as a ranking.",
             "",
         ]
 
@@ -273,15 +323,16 @@ def render_benchmark() -> str:
         lines += [
             header,
             "",
-            "| backend | precision | mean ms | p95 ms | FPS | vs PyTorch FP32 |",
-            "|---|---|---|---|---|---|",
+            "| backend | precision | median ms | spread | p95 ms | FPS "
+            "| vs PyTorch FP32 |",
+            "|---|---|---|---|---|---|---|",
         ]
         for r in sorted(rows, key=lambda x: x["mean_ms"]):
             sp = r.get("speedup_vs_pytorch_fp32")
             lines.append(
                 f"| {r['backend']} | {r['precision']} | {r['mean_ms']:.2f} | "
-                f"{r['p95_ms']:.2f} | {r['fps']:.0f} | "
-                f"{f'{sp:.2f}×' if sp else '—'} |"
+                f"±{r.get('spread_pct', 0):.1f}% | {r['p95_ms']:.2f} | "
+                f"{r['fps']:.0f} | {f'{sp:.2f}×' if sp else '—'} |"
             )
         lines.append("")
 
@@ -295,11 +346,40 @@ def render_benchmark() -> str:
             "| backend | mask mAP@50 | box mAP@50 |",
             "|---|---|---|",
         ]
+        base = (acc.get("pytorch-fp32") or {}).get("mask_mAP50")
         for k, v in acc.items():
-            mask = (f"{v['mask_mAP50']:.3f}" if "mask_mAP50" in v else "—")
-            lines.append(f"| {k} | {mask} | {v['box_mAP50']:.3f} |")
+            mask = v.get("mask_mAP50")
+            delta = ""
+            if base and mask is not None and k != "pytorch-fp32":
+                delta = f" ({mask - base:+.4f})"
+            lines.append(
+                f"| {k} | {f'{mask:.4f}' if mask is not None else '—'}{delta} "
+                f"| {v['box_mAP50']:.4f} |"
+            )
         lines.append("")
 
+        int8 = (acc.get("tensorrt-int8") or {}).get("mask_mAP50")
+        fp16 = (acc.get("tensorrt-fp16") or {}).get("mask_mAP50")
+        if int8 and fp16:
+            lines += [
+                f"**INT8 is not worth it on this model.** It costs "
+                f"{fp16 - int8:.4f} mask mAP@50 ({100 * (fp16 - int8) / fp16:.1f}% "
+                f"relative) against FP16, while its latency advantage sits "
+                f"inside the measurement spread — the two swap places between "
+                f"the typical and dense scenes. FP16 is effectively lossless "
+                f"here and is the deployment choice.",
+                "",
+                "The reason INT8 gains so little is worth stating: at these "
+                "object counts the cost is dominated by NMS and mask "
+                "decoding, not by convolution arithmetic. Quantising the "
+                "backbone optimises something that is not the bottleneck. "
+                "The next real latency win would come from post-processing "
+                "or a `max_det` cap, not from lower precision.",
+                "",
+            ]
+
+    if b.get("_accuracy_methodology"):
+        lines += [f"_{b['_accuracy_methodology']}_", ""]
     lines += [f"_{b['_methodology']}_"]
     return "\n".join(lines)
 
