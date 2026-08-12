@@ -40,6 +40,66 @@ REPORTS = REPO_ROOT / "reports"
 ARTIFACTS = REPO_ROOT / "runs" / "export"
 
 
+def load_benchmark_frames(imgsz: int) -> dict[str, dict]:
+    """Two real frames: a typical scene and the worst case.
+
+    Benchmarking on synthetic noise would be a measurement error rather
+    than a simplification — noise yields zero detections, so NMS and mask
+    decoding do almost no work, every backend looks faster than it is, and
+    the gaps between them compress.
+
+    Two frames are used because a single one cannot answer the question a
+    deployment actually asks. The median-density frame (~26 instances,
+    matching the dataset mean) shows steady-state cost; the densest frame
+    in the split shows the tail a frame deadline has to survive. Reporting
+    only the first flatters the system, reporting only the second
+    misrepresents normal operation.
+    """
+    import cv2
+
+    val_labels = DATA_YAML.parent / "labels" / "val"
+    val_images = DATA_YAML.parent / "images" / "val"
+
+    counts: list[tuple[int, str]] = []
+    if val_labels.exists():
+        for lbl in val_labels.glob("*.txt"):
+            n = sum(1 for line in lbl.read_text().splitlines() if line.strip())
+            counts.append((n, lbl.stem))
+
+    def read(stem: str):
+        for ext in (".jpg", ".jpeg", ".png"):
+            p = val_images / f"{stem}{ext}"
+            if p.exists():
+                img = cv2.imread(str(p))
+                if img is not None:
+                    return cv2.resize(img, (imgsz, imgsz)), p.name
+        return None, None
+
+    frames: dict[str, dict] = {}
+    if counts:
+        counts.sort()
+        picks = {
+            "typical": counts[len(counts) // 2],
+            "dense": counts[-1],
+        }
+        for label, (n, stem) in picks.items():
+            img, name = read(stem)
+            if img is not None:
+                frames[label] = {"image": img, "instances": n, "file": name}
+                print(f"Benchmark frame [{label}]: {name} ({n} instances)")
+
+    if not frames:
+        print("WARNING: no dataset frame found — falling back to synthetic "
+              "noise. Latency will be optimistic and NOT comparable.")
+        frames["noise"] = {
+            "image": np.random.default_rng(0).integers(
+                0, 255, (imgsz, imgsz, 3), dtype=np.uint8),
+            "instances": 0,
+            "file": "synthetic-noise",
+        }
+    return frames
+
+
 def cached_export(label: str, out_path: Path, build, reuse: bool):
     """Return an existing artifact when present, otherwise build it.
 
@@ -57,18 +117,28 @@ def cached_export(label: str, out_path: Path, build, reuse: bool):
 
 
 def validate(weights_path, data_yaml: Path, imgsz: int, device: str) -> dict | None:
-    """mAP of one backend on the held-out test split."""
+    """mAP of one backend on the held-out test split.
+
+    `task="segment"` is mandatory for exported artifacts. Loading an .onnx
+    or .engine without it makes ultralytics fall back to the detect task,
+    which then returns DetMetrics with no `.seg` attribute — the mask
+    numbers vanish rather than being reported as wrong.
+    """
     from ultralytics import YOLO
     try:
-        m = YOLO(str(weights_path))
+        m = YOLO(str(weights_path), task="segment")
         r = m.val(data=str(data_yaml), split="test", imgsz=imgsz,
                   device=device, verbose=False, plots=False)
-        return {
+        out = {
             "box_mAP50": round(float(r.box.map50), 4),
             "box_mAP50_95": round(float(r.box.map), 4),
-            "mask_mAP50": round(float(r.seg.map50), 4),
-            "mask_mAP50_95": round(float(r.seg.map), 4),
         }
+        if hasattr(r, "seg"):
+            out["mask_mAP50"] = round(float(r.seg.map50), 4)
+            out["mask_mAP50_95"] = round(float(r.seg.map), 4)
+        else:
+            print("    ! no mask metrics returned — model loaded as detect")
+        return out
     except Exception as exc:
         print(f"    ! validation failed: {exc}")
         return None
@@ -108,10 +178,7 @@ def main() -> int:
     print(f"Weights: {args.weights}")
     print(f"Input: {args.imgsz}x{args.imgsz}\n")
 
-    # One fixed image reused everywhere, so latency differences come from
-    # the backend rather than from different decode/resize work.
-    rng = np.random.default_rng(0)
-    frame = rng.integers(0, 255, (args.imgsz, args.imgsz, 3), dtype=np.uint8)
+    frames = load_benchmark_frames(args.imgsz)
 
     results = []
     accuracy = {}
@@ -119,25 +186,35 @@ def main() -> int:
     def bench(label, precision, model_path, quantize=None):
         print(f"[{label}] benchmarking...")
         try:
-            m = YOLO(str(model_path))
+            # task="segment" so an exported artifact can never silently load
+            # as a detect model and skip the mask head.
+            m = YOLO(str(model_path), task="segment")
 
-            # ultralytics >=8.4 replaced the half=/int8= flags with a single
-            # `quantize` arg (16 = FP16, 8 = INT8, None/32 = FP32).
-            def call():
-                m.predict(frame, imgsz=args.imgsz, device=args.device,
-                          quantize=quantize, verbose=False)
+            for scene, spec in frames.items():
+                img = spec["image"]
 
-            res = time_calls(call, label, precision,
-                             iterations=args.iterations, warmup=args.warmup)
-            results.append(res)
-            print(f"    {res.mean_ms:.2f} ms mean | p95 {res.p95_ms:.2f} ms "
-                  f"| {res.fps:.1f} FPS")
+                # ultralytics >=8.4 replaced half=/int8= with a single
+                # `quantize` arg (16 = FP16, 8 = INT8, None/32 = FP32).
+                def call():
+                    m.predict(img, imgsz=args.imgsz, device=args.device,
+                              quantize=quantize, verbose=False)
+
+                res = time_calls(call, label, precision,
+                                 iterations=args.iterations,
+                                 warmup=args.warmup)
+                res.scene = scene
+                res.scene_instances = spec["instances"]
+                results.append(res)
+                print(f"    [{scene}: {spec['instances']} inst] "
+                      f"{res.mean_ms:.2f} ms mean | p95 {res.p95_ms:.2f} ms "
+                      f"| {res.fps:.1f} FPS")
 
             if not args.skip_accuracy:
                 acc = validate(model_path, args.data, args.imgsz, args.device)
                 if acc:
                     accuracy[label] = acc
-                    print(f"    mask mAP50 {acc['mask_mAP50']:.4f}")
+                    if "mask_mAP50" in acc:
+                        print(f"    mask mAP50 {acc['mask_mAP50']:.4f}")
         except Exception as exc:
             print(f"    ! {label} failed: {exc}")
             traceback.print_exc(limit=2)
@@ -212,16 +289,8 @@ def main() -> int:
     # --- Report ------------------------------------------------------------
     rows = speedup_table(results)
     for r in rows:
-        label = f"{r['backend']}-{r['precision']}"
-        acc = accuracy.get(r["backend"])
-        if acc and r["precision"] in ("fp32",):
-            r["accuracy"] = acc
-
-    # Attach accuracy per (backend, precision) where it was measured.
-    for r in rows:
-        key = r["backend"]
-        if key in accuracy:
-            r.setdefault("accuracy", accuracy[key])
+        if r["backend"] in accuracy:
+            r["accuracy"] = accuracy[r["backend"]]
 
     payload = {
         "gpu": gpu,
@@ -229,12 +298,24 @@ def main() -> int:
         "iterations": args.iterations,
         "warmup": args.warmup,
         "weights": str(args.weights),
+        "scenes": {
+            k: {"file": v["file"], "instances": v["instances"]}
+            for k, v in frames.items()
+        },
+        "benchmark_input": (
+            "real warehouse frames from the val split, resized to imgsz. "
+            "Synthetic noise is deliberately avoided: it yields no "
+            "detections, so NMS and mask decoding do almost no work and "
+            "every backend reads faster than it is."
+        ),
         "backends": rows,
         "accuracy_by_backend": accuracy,
         "_methodology": (
             "Each timing brackets the call with torch.cuda.synchronize() "
             "and discards warmup iterations. Latency is end-to-end "
-            "predict() including pre/post-processing, not raw kernel time."
+            "predict() including pre/post-processing, not raw kernel time. "
+            "Speedups are computed against PyTorch FP32 within the same "
+            "scene."
         ),
     }
 
@@ -242,14 +323,22 @@ def main() -> int:
     out = REPORTS / "benchmark.json"
     out.write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
-    print("\n" + "=" * 78)
-    print(f"{'backend':<14}{'prec':<8}{'mean ms':>10}{'p95 ms':>10}"
-          f"{'FPS':>9}{'speedup':>10}")
-    print("=" * 78)
-    for r in rows:
-        print(f"{r['backend']:<14}{r['precision']:<8}{r['mean_ms']:>10.2f}"
-              f"{r['p95_ms']:>10.2f}{r['fps']:>9.1f}"
-              f"{r.get('speedup_vs_slowest', 0):>9.2f}x")
+    for scene in frames:
+        srows = [r for r in rows if r["scene"] == scene]
+        if not srows:
+            continue
+        inst = frames[scene]["instances"]
+        print("\n" + "=" * 78)
+        print(f"scene: {scene}  ({inst} instances, {frames[scene]['file']})")
+        print("=" * 78)
+        print(f"{'backend':<14}{'prec':<8}{'mean ms':>10}{'p95 ms':>10}"
+              f"{'FPS':>9}{'vs fp32':>10}")
+        print("-" * 78)
+        for r in sorted(srows, key=lambda x: x["mean_ms"]):
+            sp = r.get("speedup_vs_pytorch_fp32")
+            print(f"{r['backend']:<14}{r['precision']:<8}{r['mean_ms']:>10.2f}"
+                  f"{r['p95_ms']:>10.2f}{r['fps']:>9.1f}"
+                  f"{(f'{sp:.2f}x' if sp else '-'):>10}")
     print("=" * 78)
     print(f"\nWrote {out}")
     return 0

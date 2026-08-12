@@ -248,29 +248,59 @@ def render_benchmark() -> str:
         f"`{b['gpu']}`, {b['imgsz']}×{b['imgsz']}, batch 1, "
         f"{b['iterations']} timed iterations after {b['warmup']} warmup.",
         "",
-        "| backend | precision | mean ms | p95 ms | FPS | speedup |",
-        "|---|---|---|---|---|---|",
     ]
-    for r in sorted(b["backends"], key=lambda r: r["mean_ms"]):
-        lines.append(
-            f"| {r['backend']} | {r['precision']} | {r['mean_ms']:.2f} | "
-            f"{r['p95_ms']:.2f} | {r['fps']:.0f} | "
-            f"{r.get('speedup_vs_slowest', 1):.2f}× |"
+
+    scenes = b.get("scenes") or {}
+    if scenes:
+        desc = ", ".join(
+            f"**{k}** ({v['instances']} instances)" for k, v in scenes.items()
         )
+        lines += [
+            f"Measured on two real val frames — {desc} — because "
+            f"post-processing cost scales with how many objects are in view. "
+            f"A single frame cannot describe both steady state and the tail a "
+            f"frame deadline has to survive.",
+            "",
+        ]
+
+    by_scene: dict[str, list[dict]] = {}
+    for r in b["backends"]:
+        by_scene.setdefault(r.get("scene", "default"), []).append(r)
+
+    for scene, rows in by_scene.items():
+        inst = scenes.get(scene, {}).get("instances")
+        header = f"**{scene}**" + (f" — {inst} instances" if inst else "")
+        lines += [
+            header,
+            "",
+            "| backend | precision | mean ms | p95 ms | FPS | vs PyTorch FP32 |",
+            "|---|---|---|---|---|---|",
+        ]
+        for r in sorted(rows, key=lambda x: x["mean_ms"]):
+            sp = r.get("speedup_vs_pytorch_fp32")
+            lines.append(
+                f"| {r['backend']} | {r['precision']} | {r['mean_ms']:.2f} | "
+                f"{r['p95_ms']:.2f} | {r['fps']:.0f} | "
+                f"{f'{sp:.2f}×' if sp else '—'} |"
+            )
+        lines.append("")
 
     acc = b.get("accuracy_by_backend") or {}
     if acc:
         lines += [
-            "",
-            "Accuracy retained after export and quantisation:",
+            "Accuracy after export and quantisation, re-measured on the "
+            "held-out test split — a speedup that loses the pallets is not a "
+            "speedup:",
             "",
             "| backend | mask mAP@50 | box mAP@50 |",
             "|---|---|---|",
         ]
         for k, v in acc.items():
-            lines.append(f"| {k} | {v['mask_mAP50']:.3f} | {v['box_mAP50']:.3f} |")
+            mask = (f"{v['mask_mAP50']:.3f}" if "mask_mAP50" in v else "—")
+            lines.append(f"| {k} | {mask} | {v['box_mAP50']:.3f} |")
+        lines.append("")
 
-    lines += ["", f"_{b['_methodology']}_"]
+    lines += [f"_{b['_methodology']}_"]
     return "\n".join(lines)
 
 

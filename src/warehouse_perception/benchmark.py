@@ -34,11 +34,19 @@ class LatencyResult:
     std_ms: float
     fps: float
     peak_vram_mb: float | None = None
+    # Which input this was measured on. Latency is meaningless without it:
+    # post-processing cost scales with the number of detections, so the
+    # same backend differs several-fold between an empty aisle and a
+    # crowded one.
+    scene: str = "default"
+    scene_instances: int = 0
 
     def as_dict(self) -> dict:
         d = {
             "backend": self.backend,
             "precision": self.precision,
+            "scene": self.scene,
+            "scene_instances": self.scene_instances,
             "iterations": self.iterations,
             "mean_ms": round(self.mean_ms, 2),
             "p50_ms": round(self.p50_ms, 2),
@@ -113,13 +121,35 @@ def time_calls(
 
 
 def speedup_table(results: list[LatencyResult]) -> list[dict]:
-    """Annotate each result with its speedup over the slowest backend."""
+    """Annotate each result with its speedup over the PyTorch FP32 baseline.
+
+    Speedups are computed **within a scene**. Comparing a backend measured
+    on a crowded frame against one measured on an empty frame would mix
+    the effect being studied with the input, so each scene has its own
+    baseline.
+
+    PyTorch FP32 is the reference rather than "slowest available" because
+    it is the thing a deployment is actually replacing; a floating
+    baseline would change meaning whenever a backend is added or removed.
+    """
     if not results:
         return []
-    baseline = max(r.mean_ms for r in results)
+
+    baselines: dict[str, float] = {}
+    for r in results:
+        if r.backend == "pytorch" and r.precision == "fp32":
+            baselines[r.scene] = r.mean_ms
+    for r in results:  # fall back to the slowest in-scene result
+        baselines.setdefault(r.scene, max(
+            x.mean_ms for x in results if x.scene == r.scene
+        ))
+
     rows = []
     for r in results:
         d = r.as_dict()
-        d["speedup_vs_slowest"] = round(baseline / r.mean_ms, 2) if r.mean_ms else None
+        base = baselines.get(r.scene)
+        d["speedup_vs_pytorch_fp32"] = (
+            round(base / r.mean_ms, 2) if base and r.mean_ms else None
+        )
         rows.append(d)
     return rows
