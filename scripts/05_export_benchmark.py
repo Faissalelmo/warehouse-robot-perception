@@ -65,6 +65,9 @@ def main() -> int:
     ap.add_argument("--iterations", type=int, default=200)
     ap.add_argument("--warmup", type=int, default=30)
     ap.add_argument("--skip-int8", action="store_true")
+    ap.add_argument("--workspace", type=float, default=2.0,
+                    help="TensorRT builder workspace in GiB; keep well under "
+                         "total VRAM or the engine build itself OOMs")
     ap.add_argument("--skip-accuracy", action="store_true",
                     help="latency only; skips the per-backend val pass")
     args = ap.parse_args()
@@ -89,14 +92,16 @@ def main() -> int:
     results = []
     accuracy = {}
 
-    def bench(label, precision, model_path, half=False):
+    def bench(label, precision, model_path, quantize=None):
         print(f"[{label}] benchmarking...")
         try:
             m = YOLO(str(model_path))
 
+            # ultralytics >=8.4 replaced the half=/int8= flags with a single
+            # `quantize` arg (16 = FP16, 8 = INT8, None/32 = FP32).
             def call():
                 m.predict(frame, imgsz=args.imgsz, device=args.device,
-                          half=half, verbose=False)
+                          quantize=quantize, verbose=False)
 
             res = time_calls(call, label, precision,
                              iterations=args.iterations, warmup=args.warmup)
@@ -114,8 +119,8 @@ def main() -> int:
             traceback.print_exc(limit=2)
 
     # --- PyTorch baselines -------------------------------------------------
-    bench("pytorch", "fp32", args.weights, half=False)
-    bench("pytorch", "fp16", args.weights, half=True)
+    bench("pytorch", "fp32", args.weights, quantize=None)
+    bench("pytorch", "fp16", args.weights, quantize=16)
 
     # --- ONNX --------------------------------------------------------------
     print("\n[onnx] exporting...")
@@ -132,7 +137,8 @@ def main() -> int:
     print("\n[tensorrt-fp16] exporting (engine build takes several minutes)...")
     try:
         engine_fp16 = YOLO(str(args.weights)).export(
-            format="engine", imgsz=args.imgsz, half=True, device=args.device
+            format="engine", imgsz=args.imgsz, quantize=16,
+            device=args.device, workspace=args.workspace,
         )
         print(f"    exported {engine_fp16}")
         bench("tensorrt", "fp16", engine_fp16)
@@ -144,11 +150,14 @@ def main() -> int:
     if not args.skip_int8:
         print("\n[tensorrt-int8] exporting with calibration...")
         try:
-            # INT8 needs real images to calibrate activation ranges;
-            # calibrating on noise would produce a fast, useless engine.
+            # INT8 needs real images to calibrate activation ranges, which is
+            # why `data` is passed: ultralytics builds a calibration
+            # dataloader from it. Calibrating on synthetic noise would
+            # produce a fast and useless engine.
             engine_int8 = YOLO(str(args.weights)).export(
-                format="engine", imgsz=args.imgsz, int8=True,
+                format="engine", imgsz=args.imgsz, quantize=8,
                 data=str(args.data), device=args.device, batch=1,
+                workspace=args.workspace,
             )
             print(f"    exported {engine_int8}")
             bench("tensorrt", "int8", engine_int8)
