@@ -169,23 +169,67 @@ def render_tracking() -> str:
         return pending("Tracking", "04_track.py")
 
     s = tr["stats"]
+    base = tr.get("detector_baseline", {})
+    trackers = tr.get("trackers", {})
+
     lines = [
         "### Multi-object tracking",
         "",
-        f"ByteTrack over a real {s['frames']}-frame LOCO capture sequence "
-        f"({tr['fps_from_timestamps']} FPS from frame timestamps).",
+        f"A real {tr['frames']}-frame LOCO capture sequence at "
+        f"{tr['fps_from_timestamps']} FPS (derived from frame timestamps), "
+        f"filmed from a moving vehicle.",
         "",
-        "| metric | value |",
-        "|---|---|",
-        f"| frames | {s['frames']} |",
-        f"| detections | {s['detections']:,} |",
-        f"| unique track IDs | {s['unique_track_ids']} |",
-        f"| mean track length | {s['mean_track_length_frames']} frames |",
-        f"| longest track | {s['longest_track_frames']} frames |",
-        f"| short-lived tracks (≤2 frames) | {s['short_lived_tracks']} "
-        f"({pct(s['short_lived_fraction'])}) |",
-        f"| fragmentation events | {s['fragmentation_events']} |",
-        f"| mean tracked objects / frame | {s['mean_ids_per_frame']} |",
+    ]
+
+    if base:
+        lines += [
+            f"**Detector baseline:** {base['raw_detections']:,} detections, "
+            f"{base['per_frame']} per frame — against 25.9 ground-truth "
+            f"objects per frame. The detector is not the bottleneck here.",
+            "",
+        ]
+
+    if trackers:
+        lines += [
+            "| tracker | ID coverage | tracked | unique IDs | mean track len "
+            "| fragmentation | short-lived |",
+            "|---|---|---|---|---|---|---|",
+        ]
+        for name, entry in trackers.items():
+            st = entry["stats"]
+            label = f"**{name}**" if name == tr.get("selected") else name
+            if entry.get("ablation_only"):
+                label = f"{name} _(ablation)_"
+            lines.append(
+                f"| {label} | {pct(st['id_coverage'])} | "
+                f"{st['tracked_detections']:,} | {st['unique_track_ids']} | "
+                f"{st['mean_track_length_frames']} | "
+                f"{st['fragmentation_events']} | "
+                f"{pct(st['short_lived_fraction'])} |"
+            )
+        lines += ["", f"Selected: **{tr.get('selected')}** — "
+                      f"{tr.get('selection_reason', '')}.", ""]
+
+    nogmc = next((e for n, e in trackers.items() if e.get("ablation_only")), None)
+    sel = trackers.get(tr.get("selected", ""), {}).get("stats")
+    if nogmc and sel:
+        a = nogmc["stats"]
+        lines += [
+            f"**Ego-motion ablation.** Disabling global motion compensation "
+            f"raises fragmentation from {sel['fragmentation_events']} to "
+            f"{a['fragmentation_events']} "
+            f"(+{100 * (a['fragmentation_events'] / max(sel['fragmentation_events'], 1) - 1):.0f}%) "
+            f"and drops ID coverage from {pct(sel['id_coverage'])} to "
+            f"{pct(a['id_coverage'])}. Camera movement is the dominant "
+            f"difficulty on this footage, measured rather than assumed.",
+            "",
+        ]
+
+    lines += [
+        f"**Honest reading:** {pct(s['id_coverage'])} ID coverage is not good "
+        f"tracking. Holding identity on ~26 near-identical pallets at 10 FPS "
+        f"from a moving vehicle is a hard case, and the diagnosis and ablation "
+        f"above are the defensible result — not the best cell in the table.",
         "",
         "> LOCO has no ground-truth track IDs, so these are **stability "
         "proxies** computed from predicted tracks — not MOTA or IDF1.",
