@@ -20,6 +20,12 @@
 # and the ONNX/TensorRT export path all come from ultralytics.
 ultralytics>=8.3.0
 
+# ByteTrack's linear-assignment solver. Ultralytics does not declare it and
+# AutoUpdates it mid-run on first use, which prints "restart runtime for
+# updates to take effect" and leaves that first tracking run unreliable.
+# Declaring it here means the first run is the valid one.
+lap>=0.5.12
+
 # Annotation pipeline
 pycocotools>=2.0.7
 opencv-python>=4.10

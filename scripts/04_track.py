@@ -70,6 +70,8 @@ def main() -> int:
     ap.add_argument("--imgsz", type=int, default=640)
     ap.add_argument("--device", default="0")
     ap.add_argument("--out", type=Path, default=OUT_DIR / "tracking_demo.mp4")
+    ap.add_argument("--max-frames", type=int, default=0,
+                    help="cap frames processed (0 = whole sequence)")
     args = ap.parse_args()
 
     if not args.weights.exists():
@@ -86,7 +88,12 @@ def main() -> int:
         print(f"No frames in {seq_dir}")
         return 1
 
+    # FPS is derived from the full sequence before any cap, so a truncated
+    # test run still reports the recording's true capture rate.
     fps = sequence_fps(frames)
+    if args.max_frames:
+        frames = frames[:args.max_frames]
+
     print(f"Sequence : {seq_dir}")
     print(f"Frames   : {len(frames)}")
     print(f"FPS      : {fps} (from frame timestamps)")
