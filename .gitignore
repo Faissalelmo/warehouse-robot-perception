@@ -26,6 +26,11 @@ weights/
 # The aggregated report (reports/annotation_qc.json) is what's committed.
 reports/annotation_log.jsonl
 
+# Rendered videos. Four tracker variants at ~44 MB each would put 175 MB of
+# regenerable output into every clone. docs/tracking_demo.gif (5 MB) carries
+# the visual; run scripts/04_track.py to regenerate the full videos.
+outputs/
+
 # OS / editor
 .DS_Store
 Thumbs.db
