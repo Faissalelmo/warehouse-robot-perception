@@ -33,9 +33,24 @@ numpy>=1.26
 Pillow>=10.3
 shapely>=2.0          # polygon simplification / validity repair for masks
 
-# Export & inference backends
+# Export & inference backends.
+#
+# onnxruntime-gpu is capped below 1.23: from that release the PyPI wheels
+# link against CUDA 13 (cublasLt64_13.dll) while this project runs the
+# CUDA 12.6 torch build. The mismatch does not fail at import — the CUDA
+# provider is still *listed* by get_available_providers() — it fails only
+# when a session tries to bind an input, with a confusing "no data
+# transfer registered for copying tensors" error. Verify with:
+#   ort.InferenceSession(model, providers=["CUDAExecutionProvider"]).run(...)
 onnx>=1.16
-onnxruntime-gpu>=1.18
+onnxruntime-gpu>=1.18,<1.23
+
+# TensorRT engine export in ultralytics >=8.4 goes through ModelOpt for any
+# quantized precision. Ultralytics AutoUpdates it mid-run if missing, but
+# the already-running process cannot import the fresh install, so the
+# export fails with "No module named 'modelopt'" after the engine build has
+# already started. Declaring it avoids that entirely.
+nvidia-modelopt[onnx]>=0.44
 
 # Data handling and reporting
 pandas>=2.2

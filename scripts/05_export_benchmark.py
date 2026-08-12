@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import shutil
 import sys
 import traceback
 from pathlib import Path
@@ -36,6 +37,23 @@ DATA_YAML = REPO_ROOT / "data" / "processed" / "loco-seg" / "data.yaml"
 DEFAULT_WEIGHTS = (REPO_ROOT / "runs" / "segment" / "yolo11s-seg-loco"
                    / "weights" / "best.pt")
 REPORTS = REPO_ROOT / "reports"
+ARTIFACTS = REPO_ROOT / "runs" / "export"
+
+
+def cached_export(label: str, out_path: Path, build, reuse: bool):
+    """Return an existing artifact when present, otherwise build it.
+
+    TensorRT engine builds take minutes each and are deterministic for a
+    fixed model, precision and GPU, so rebuilding them on every re-run
+    wastes most of the benchmark's wall time. Engines are hardware- and
+    version-specific, so the cache is only safe within one machine — hence
+    --no-reuse to force a rebuild.
+    """
+    if reuse and out_path.exists():
+        print(f"    reusing existing {out_path.name} "
+              f"({out_path.stat().st_size / 1e6:.1f} MB) — pass --no-reuse to rebuild")
+        return out_path
+    return build()
 
 
 def validate(weights_path, data_yaml: Path, imgsz: int, device: str) -> dict | None:
@@ -68,6 +86,12 @@ def main() -> int:
     ap.add_argument("--workspace", type=float, default=2.0,
                     help="TensorRT builder workspace in GiB; keep well under "
                          "total VRAM or the engine build itself OOMs")
+    ap.add_argument("--no-reuse", action="store_true",
+                    help="rebuild ONNX/TensorRT artifacts instead of reusing "
+                         "any already on disk")
+    ap.add_argument("--only", nargs="+", default=None,
+                    help="run only these backends "
+                         "(pytorch onnxruntime tensorrt-fp16 tensorrt-int8)")
     ap.add_argument("--skip-accuracy", action="store_true",
                     help="latency only; skips the per-backend val pass")
     args = ap.parse_args()
@@ -118,52 +142,72 @@ def main() -> int:
             print(f"    ! {label} failed: {exc}")
             traceback.print_exc(limit=2)
 
+    def wanted(name: str) -> bool:
+        return args.only is None or name in args.only
+
+    ARTIFACTS.mkdir(parents=True, exist_ok=True)
+    reuse = not args.no_reuse
+
     # --- PyTorch baselines -------------------------------------------------
-    bench("pytorch", "fp32", args.weights, quantize=None)
-    bench("pytorch", "fp16", args.weights, quantize=16)
+    if wanted("pytorch"):
+        bench("pytorch", "fp32", args.weights, quantize=None)
+        bench("pytorch", "fp16", args.weights, quantize=16)
 
-    # --- ONNX --------------------------------------------------------------
-    print("\n[onnx] exporting...")
-    try:
-        onnx_path = YOLO(str(args.weights)).export(
-            format="onnx", imgsz=args.imgsz, opset=17, simplify=True, dynamic=False
-        )
-        print(f"    exported {onnx_path}")
-        bench("onnxruntime", "fp32", onnx_path)
-    except Exception as exc:
-        print(f"    ! onnx export failed: {exc}")
-
-    # --- TensorRT FP16 -----------------------------------------------------
-    print("\n[tensorrt-fp16] exporting (engine build takes several minutes)...")
-    try:
-        engine_fp16 = YOLO(str(args.weights)).export(
-            format="engine", imgsz=args.imgsz, quantize=16,
-            device=args.device, workspace=args.workspace,
-        )
-        print(f"    exported {engine_fp16}")
-        bench("tensorrt", "fp16", engine_fp16)
-    except Exception as exc:
-        print(f"    ! tensorrt fp16 export failed: {exc}")
-        traceback.print_exc(limit=2)
-
-    # --- TensorRT INT8 -----------------------------------------------------
-    if not args.skip_int8:
-        print("\n[tensorrt-int8] exporting with calibration...")
+    # --- ONNX Runtime ------------------------------------------------------
+    if wanted("onnxruntime"):
+        print("\n[onnxruntime] exporting...")
+        onnx_out = ARTIFACTS / "model.onnx"
         try:
-            # INT8 needs real images to calibrate activation ranges, which is
-            # why `data` is passed: ultralytics builds a calibration
-            # dataloader from it. Calibrating on synthetic noise would
-            # produce a fast and useless engine.
-            engine_int8 = YOLO(str(args.weights)).export(
-                format="engine", imgsz=args.imgsz, quantize=8,
-                data=str(args.data), device=args.device, batch=1,
-                workspace=args.workspace,
-            )
-            print(f"    exported {engine_int8}")
-            bench("tensorrt", "int8", engine_int8)
+            def build_onnx():
+                p = Path(YOLO(str(args.weights)).export(
+                    format="onnx", imgsz=args.imgsz, opset=17,
+                    simplify=True, dynamic=False,
+                ))
+                shutil.move(str(p), onnx_out)
+                return onnx_out
+
+            onnx_path = cached_export("onnx", onnx_out, build_onnx, reuse)
+            bench("onnxruntime", "fp32", onnx_path)
         except Exception as exc:
-            print(f"    ! tensorrt int8 export failed: {exc}")
+            print(f"    ! onnx export failed: {exc}")
+
+    # --- TensorRT ----------------------------------------------------------
+    # Each precision gets its own filename. Ultralytics writes every engine
+    # to <weights>.engine, so exporting INT8 after FP16 silently overwrites
+    # the FP16 engine — and with reuse enabled the benchmark would then
+    # measure the wrong one while labelling it correctly.
+    def trt(name: str, precision: str, quantize: int, calibrate: bool):
+        if not wanted(name):
+            return
+        print(f"\n[{name}] exporting "
+              f"({'with calibration, ' if calibrate else ''}"
+              f"engine build takes several minutes)...")
+        out = ARTIFACTS / f"model_trt_{precision}.engine"
+        try:
+            def build():
+                kwargs = dict(
+                    format="engine", imgsz=args.imgsz, quantize=quantize,
+                    device=args.device, workspace=args.workspace,
+                )
+                if calibrate:
+                    # INT8 needs real images to calibrate activation ranges;
+                    # ultralytics builds a calibration loader from `data`.
+                    # Calibrating on synthetic noise would produce a fast and
+                    # useless engine.
+                    kwargs.update(data=str(args.data), batch=1)
+                p = Path(YOLO(str(args.weights)).export(**kwargs))
+                shutil.move(str(p), out)
+                return out
+
+            engine = cached_export(name, out, build, reuse)
+            bench("tensorrt", precision, engine)
+        except Exception as exc:
+            print(f"    ! {name} failed: {exc}")
             traceback.print_exc(limit=2)
+
+    trt("tensorrt-fp16", "fp16", 16, calibrate=False)
+    if not args.skip_int8:
+        trt("tensorrt-int8", "int8", 8, calibrate=True)
 
     # --- Report ------------------------------------------------------------
     rows = speedup_table(results)
